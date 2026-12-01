@@ -22,7 +22,7 @@ Open the address printed by Vite. If PowerShell blocks `npm.ps1`, use `npm.cmd` 
 | `/adc` | ADC Laboratory: codes, binary register, errors and transfer theory |
 | `/dac` | DAC Laboratory: held/filtered reconstruction and R-2R explanation |
 | `/comparison` | Synchronized chain and the existing 4-bit/8-bit comparisons |
-| `/hardware` | ESP32 connection, received data and calibration diagnostics |
+| `/hardware` | ESP32-C3 and classic BLE, live PPG, PCF8591 conversion and diagnostics |
 
 The shared session preserves settings, running acquisition, buffers and BLE connection across page navigation. Refreshing the browser starts a new session. Navigation uses browser History APIs without an added routing dependency. Production static hosting must serve `index.html` for these page paths while serving `/assets/` as real files; Vite development and preview servers handle this automatically. Deploy the complete `dist/` directory together so its HTML and hashed assets match.
 
@@ -72,28 +72,12 @@ The R-2R schematic is educational. A conventional unloaded ladder gives `Vref * 
 
 ## ESP32 Live Mode
 
-Use a Web Bluetooth capable browser, such as supported desktop Chrome/Edge, with Bluetooth enabled and **HTTPS or localhost**. Simulation works without Bluetooth; unsupported browsers receive an explanation and disabled Connect button. Browser/OS support varies; do not assume Firefox, Safari or iOS support.
+Use supported desktop Chrome or Edge, enable Bluetooth, and open BioScope over **HTTPS or localhost**. Open **ESP32** in the navigation and click **Connect ESP32**. The browser asks you to select the nearby board. The public demonstration is available at [BioScope Hardware](https://hleizo.github.io/digital-electronics111/hardware/).
 
-1. Follow the [firmware build, upload, wiring and calibration guide](firmware/README.md). Target is the **original/classic ESP32 DevKit**, not S2/S3/C3/C6. Install Arduino-ESP32 3.3.11, select **ESP32 Dev Module**, open `firmware/BioScopeESP32/BioScopeESP32.ino`, select the board's serial port and upload.
-2. Choose **ESP32**, press **Connect ESP32**, then choose **BioScope-ESP32**. Connection is explicit; no automatic chooser/reconnect. Incoming readings feed the existing educational ADC/DAC chain. Virtual signal controls are disabled.
-3. Inspect raw counts, estimate provenance, receiving status, rates and loss diagnostics. Disconnect explicitly or return to Simulation to release BLE and clear source history.
+- For the **ESP32-C3**, follow the [wiring, Arduino IDE, and demonstration guide](firmware/README.md), then choose **BioScope-ESP32-C3**. The Hardware page offers PCF8591 analog input and physical DAC at 100 samples/s, MAX30102 red/infrared optical PPG at 50 records/s, and optional PPG-to-DAC reconstruction.
+- For the **classic ESP32**, follow the [original reference guide](firmware/BioScopeESP32/README.md) and choose **BioScope-ESP32**. It uses the original GPIO34 ADC and eFuse calibration path.
 
-**Safe wiring:** a 10 kΩ educational potentiometer between board 3.3 V and GND, wiper to **GPIO34 (ADC1)**. Never connect 5 V directly to ESP32 inputs. Follow board electrical limits; full potentiometer travel can exceed the ADC's accurately measurable range. Do not connect this prototype to patients/electrodes. Optional GPIO25 DAC is off by default and supports only a suitable high-impedance measurement input with common GND; see the hardware guide.
-
-Firmware samples nominally at **100 samples/s**, 12-bit counts 0–4095, 11 dB attenuation, normally four samples per notification (~25 notifications/s). Browser rendering is separate. Internal ESP32 ADC reference is not a 3.3 V full-scale input reference. Available eFuse lookup calibration estimates voltage from the same raw reading; otherwise `raw/4095 * 3.1 V` is explicitly labeled **approximate**. Known incompatible device metadata rejects connection instead of assuming compatible timing/scaling.
-
-The browser/parser/firmware share service UUID `9d2f0001-7d9a-4b6f-8c20-1a5d3e700001`; notify and metadata UUIDs replace `0001` with `0002` and `0003`. Exact notification payload:
-
-| Bytes | Meaning |
-| --- | --- |
-| 0–1 | First sample sequence, uint16 little-endian |
-| 2 | Sample count, 1–4 |
-| 3 | Reserved flags, 0 |
-| 4 onward | Count × uint16 little-endian raw readings |
-
-Sequence position determines sample time, including wrap and missing slots. Gaps never receive invented samples. Duplicate, late, overlapping and malformed packets are handled explicitly. Gap events cannot uniquely identify lost notification counts; firmware acquisition overruns can also cause gaps. After an outage of at least 32,768 sample slots (~328 seconds), reconnect because ordering becomes ambiguous.
-
-Hardware green lines guide between adjacent received estimates; they do not measure the continuous signal between samples. Stale input freezes. A latest-value display hold lasts at most one four-sample batch. Error/RMS comparisons use received held estimates and omit unknown gaps; they are not bench accuracy measurements. Browser reconstruction is software output, separate from optional physical GPIO25 output.
+The PCF8591's 8-bit ADC codes and the MAX30102's 18-bit optical counts remain available in their original units. The browser labels the PCF8591 DAC prediction and the physical AOUT loopback estimate separately, when the loopback is wired and enabled. Analog voltage estimates can feed the educational ADC/DAC instruments. Optical counts stay on the Hardware page. The hardware guide describes BLE framing, timing, and sensor status. Disconnect or select **Simulation** to release the board. Stale samples leave a frozen trace.
 
 ## Validation and limits
 
@@ -109,7 +93,7 @@ With the dev server running, `npm run test:browser` runs headless Chrome/Edge ch
 
 Samples and three reconstruction buffers have fixed capacity (20,002 records); source history is time-pruned and capped. One acquisition-first animation scheduler keeps all panels aligned, caches grids and stops on pause; readouts refresh around 10 Hz. Rendering targets ~60 FPS on capable hardware. Dense 20,000-point/filter/comparison views and background tabs can reduce refresh; sampling remains timestamp-based. Extrema and RMS are numerical estimates, not exact analytical or laboratory measurements.
 
-Both firmware variants compile with Arduino-ESP32 3.3.11; details are in the hardware guide. **No physical ESP32 was connected or tested.** BLE radio operation, actual sampling jitter, voltage accuracy and GPIO25 output require the intended board and measurement equipment. No medical-use accuracy is claimed.
+The ESP32-C3 firmware and I²C scanner build with Arduino-ESP32 4.0.0. The classic reference guide records the original ESP32 builds with Arduino-ESP32 3.3.11. Physical I²C, BLE radio operation, sampling jitter, and converter performance require verification on the bench.
 
 ## Source layout
 
@@ -121,4 +105,4 @@ Both firmware variants compile with Arduino-ESP32 3.3.11; details are in the har
 - `src/services/bluetooth/`: strict packet/calibration parser and typed GATT transport.
 - `src/hooks/`, `src/utils/`: acquisition/readout lifecycles and shared frame scheduler.
 - `src/types/`, `src/config/`: shared contracts and defaults.
-- `tests/`, `firmware/`: automated checks and classic ESP32 reference sketch.
+- `tests/`, `firmware/`: automated checks, ESP32-C3 and classic ESP32 sketches, and a standalone I²C scanner.

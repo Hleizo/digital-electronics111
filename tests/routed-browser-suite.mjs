@@ -1,10 +1,13 @@
 // Browser integration for the six real pages. BLE is an explicit software mock.
 export async function runBrowserSuite(q) {
   const { cdp, evaluate, select, slider, number, toggle, metric, click, setBits, resume, pause, delay, screenshot, check, errors, baseURL, outputDirectory, writeFile, path, helpers } = q
+  const base = new URL(baseURL.endsWith('/') ? baseURL : baseURL + '/')
+  const urlFor = route => new URL(route.slice(1), base)
   const to = async route => {
-    await evaluate(`document.querySelector('.site-nav a[href="${route}"]').click()`)
+    const pathname = urlFor(route).pathname
+    await evaluate(`document.querySelector('.site-nav a[href="${pathname}"]').click()`)
     await delay(100)
-    check(await evaluate(`location.pathname===${JSON.stringify(route)}`), `navigation reaches ${route}`)
+    check(await evaluate(`location.pathname===${JSON.stringify(pathname)}`), `navigation reaches ${route}`)
   }
   const setDC = async voltage => { await to('/signal'); await select('Waveform','dc'); await number('DC voltage',voltage); await resume(); await delay(140); await pause() }
   check(await evaluate('document.querySelectorAll(".home-page canvas").length===2&&!document.querySelector(".control-panel")&&!document.querySelector(".measurement-card")'),'homepage has custom illustrations without the instrument dashboard')
@@ -46,7 +49,7 @@ export async function runBrowserSuite(q) {
   await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false})
 
   for(const route of ['/','/signal','/adc','/dac','/comparison','/hardware']) {
-    const response=await fetch(new URL(route,baseURL));check(response.ok,`direct HTTP entry for ${route} resolves`)
+    const response=await fetch(urlFor(route));check(response.ok,`direct HTTP entry for ${route} resolves`)
   }
   await select('Waveform','dc');await number('DC voltage',1.65);await resume();await delay(180);await pause()
   const elapsed=await metric('Elapsed acquisition')
@@ -62,8 +65,8 @@ export async function runBrowserSuite(q) {
   await resume();await delay(160);await to('/adc');await delay(180);await to('/signal');await pause()
   check(await metric('Elapsed acquisition')>elapsed+.2,'active acquisition continues while its original page is unmounted')
   await to('/adc');await evaluate('history.back()');await delay(120)
-  check(await evaluate('location.pathname==="/signal"&&window.qa.control("DC voltage").value==="1.65"'),'browser Back preserves the laboratory session')
-  await evaluate('history.forward()');await delay(120);check(await evaluate('location.pathname==="/adc"'),'browser Forward navigates the real route')
+  check(await evaluate(`location.pathname===${JSON.stringify(urlFor('/signal').pathname)}&&window.qa.control("DC voltage").value==="1.65"`),'browser Back preserves the laboratory session')
+  await evaluate('history.forward()');await delay(120);check(await evaluate(`location.pathname===${JSON.stringify(urlFor('/adc').pathname)}`),'browser Forward navigates the real route')
 
   for(const bits of [8,4]) {
     await to('/adc');await setBits(bits)
@@ -136,6 +139,21 @@ export async function runBrowserSuite(q) {
   check(await evaluate('document.querySelector(".hardware-message").textContent.includes("ESP32 disconnected")'),'unexpected hardware disconnect remains explicit')
   await evaluate('window.bleFixture.calibrated=true');await click('.hardware-actions .primary-button');await delay(100);await evaluate('window.bleFixture.send(0,[0,1024,2048,4095])');await delay(300)
   check(Math.abs(await metric('Hardware voltage estimate')-2.8)<.00001,'reconnection uses actual supplied calibration metadata')
+  await evaluate('window.bleFixture.disconnect();window.bleFixture.c3=true');await delay(100)
+  await click('.hardware-actions .primary-button');await delay(150)
+  await evaluate('window.bleFixture.sendC3(0,[[42,42,38,3],[255,255,252,3]])');await delay(325)
+  check(await metric('Raw hardware ADC')===255&&await metric('DAC code written')===255&&await metric('AOUT loopback ADC')===252,'C3 Hardware keeps PCF input, DAC code and the actual loopback separate')
+  check(await evaluate('document.querySelectorAll(".hardware-chain canvas").length===3&&document.querySelector(".hardware-sensors").textContent.includes("ready")'),'C3 analog mode renders physical conversion scopes and sensor status')
+  await to('/adc');check(await evaluate('window.qa.validate(255*3.3/256,8,3.3)'),'C3 analog estimates can drive the existing educational ADC route')
+  await to('/hardware');await select('Acquisition mode','ppg');await delay(125)
+  await evaluate('window.bleFixture.sendC3(0,[[255,255,3,0,0,2],[42,1,2,200,100,1]])');await delay(325)
+  check(await metric('Red PPG')===131370&&await metric('Infrared PPG')===91336&&await metric('Hardware sample rate')===50,'PPG displays unmodified optical counts at the FIFO record rate')
+  check(await evaluate('document.querySelectorAll(".hardware-chain canvas").length===2&&!document.querySelector(".hardware-visualization [aria-label*=Voltage]")'),'PPG does not display an analog waveform or a DAC trace')
+  await to('/signal');check(await evaluate('Number.isNaN(window.qa.metric("Input voltage"))'),'the optical stream does not enter the educational voltage pipeline')
+  await to('/hardware');await select('Acquisition mode','ppg-dac');await delay(150)
+  await evaluate('window.bleFixture.sendC3(0,[[255,255,15,200,100,1,128,120]])');await delay(325)
+  check(await metric('Red PPG')===262143&&await metric('DAC code written')===128&&await metric('AOUT loopback ADC')===120,'PPG-to-DAC retains the raw counts and adds optional physical reconstruction')
+  await screenshot('hardware-c3-ppg-dac.png')
   await evaluate('Array.from(document.querySelectorAll(".mode-selector button")).find(e=>e.textContent.includes("Simulation")).click()');await delay(150)
   check(await evaluate('!window.bleFixture.device.gatt.connected'),'returning to Simulation explicitly releases the hardware connection')
   await to('/signal');await click('.scope-transport .transport-reset');await delay(100);check(await metric('Elapsed acquisition')===0&&await evaluate('Number.isNaN(window.qa.metric("Input voltage"))'),'reset clears the current session without generating readings')
@@ -145,7 +163,7 @@ export async function runBrowserSuite(q) {
   check(await evaluate('window.probe.frames["panel-8D"]')>frames+5&&heapAfter.usedSize-heapBefore.usedSize<4_000_000,'full sample windows continue rendering with bounded retained heap')
   await pause();await to('/');await delay(200);check(await evaluate('!document.querySelector(".control-panel")'),'returning home keeps the journal separate from laboratory controls')
   const unsupported=await cdp('Page.addScriptToEvaluateOnNewDocument',{source:"Object.defineProperty(navigator,'bluetooth',{configurable:true,value:undefined})"})
-  await cdp('Page.navigate',{url:new URL('/hardware',baseURL).href});await delay(300);await evaluate(helpers)
+  await cdp('Page.navigate',{url:urlFor('/hardware').href});await delay(350);await evaluate(helpers)
   check(await evaluate('document.querySelector(".hardware-actions .primary-button").disabled&&document.querySelector(".hardware-message").textContent.includes("does not support Web Bluetooth")'),'direct hardware route explains unsupported browsers without a fake connection')
   await cdp('Page.removeScriptToEvaluateOnNewDocument',{identifier:unsupported.identifier})
   check(errors.length===0,'no browser runtime exceptions across pages, animation and laboratory workflows')

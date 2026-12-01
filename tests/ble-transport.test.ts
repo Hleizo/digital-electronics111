@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Esp32Bluetooth, BLE_UUIDS } from '../src/services/bluetooth/index.ts'
+import { Esp32Bluetooth, BLE_UUIDS, BLE_CONTROL_UUID, BLE_STATUS_UUID } from '../src/services/bluetooth/index.ts'
 import type { BluetoothAdapter, BluetoothCharacteristic, BluetoothDeviceHandle, BluetoothGattServer, BluetoothService, HardwareSample } from '../src/services/bluetooth/types.ts'
 
 function packet(first: number, readings: number[]) {
@@ -21,19 +21,24 @@ class Characteristic extends EventTarget implements BluetoothCharacteristic {
   async readValue() { if (!this.payload) throw Error('No metadata'); return this.payload }
   notify(value: DataView) { this.value = value; this.dispatchEvent(new Event('characteristicvaluechanged')) }
 }
-function fixture(metadata: DataView | null = json(calibration)) {
+function fixture(metadata: DataView | null = json(calibration), c3 = false) {
   const characteristic = new Characteristic()
   const metadataCharacteristic = new Characteristic(metadata ?? undefined)
+  let settings = Uint8Array.of(1, 1, 2, 2)
+  const control = new Characteristic()
+  const status = new Characteristic()
+  status.readValue = async () => new DataView(settings.buffer)
+  Object.assign(control, { async writeValueWithResponse(value: Uint8Array) { settings = Uint8Array.of(value[0], (settings[1] + 1) & 63, settings[2], settings[3]) } })
   const requested: unknown[] = []
   const device = new EventTarget() as BluetoothDeviceHandle
-  device.name = 'BioScope-ESP32'
-  const service: BluetoothService = { async getCharacteristic(uuid) { if (uuid===BLE_UUIDS.data) return characteristic; if(uuid===BLE_UUIDS.metadata && metadata) return metadataCharacteristic; throw Object.assign(Error('missing characteristic'),{name:'NotFoundError'}) } }
+  device.name = c3 ? 'BioScope-ESP32-C3' : 'BioScope-ESP32'
+  const service: BluetoothService = { async getCharacteristic(uuid) { if (uuid===BLE_UUIDS.data) return characteristic; if(uuid===BLE_UUIDS.metadata && metadata) return metadataCharacteristic; if (c3 && uuid === BLE_CONTROL_UUID) return control; if (c3 && uuid === BLE_STATUS_UUID) return status; throw Object.assign(Error('missing characteristic'),{name:'NotFoundError'}) } }
   const server: BluetoothGattServer = { connected:false,async connect(){this.connected=true;return this},disconnect(){this.connected=false;device.dispatchEvent(new Event('gattserverdisconnected'))},async getPrimaryService(uuid){assert.equal(uuid,BLE_UUIDS.service);return service} }
   device.gatt=server
   const bluetooth: BluetoothAdapter = { async requestDevice(options){requested.push(options);return device} }
   let now=0
   const transport=new Esp32Bluetooth({bluetooth,secureContext:true,now:()=>now})
-  return { transport,characteristic,device,server,requested,setNow(value:number){now=value} }
+  return { transport,characteristic,device,server,requested,control,setSensorHealth(pcf: number, ppg: number){settings[2]=pcf;settings[3]=ppg},setNow(value:number){now=value} }
 }
 
 test('transport never opens a chooser without connect and subscribes to matching GATT notifications', async () => {
@@ -41,7 +46,7 @@ test('transport never opens a chooser without connect and subscribes to matching
   assert.equal(f.requested.length,0)
   assert.equal(f.transport.snapshot().status,'disconnected')
   await f.transport.connect()
-  assert.deepEqual(f.requested,[{filters:[{services:[BLE_UUIDS.service]}]}])
+  assert.deepEqual(f.requested,[{filters:[{services:[BLE_UUIDS.service]},{namePrefix:'BioScope-ESP32'}],optionalServices:[BLE_UUIDS.service]}])
   assert.equal(f.characteristic.started,1)
   assert.equal(f.transport.snapshot().deviceName,'BioScope-ESP32')
   assert.equal(f.transport.snapshot().status,'connected')
@@ -171,7 +176,8 @@ test('notification subscription failure disconnects and removes data listeners',
   await f.transport.connect()
   assert.equal(f.transport.snapshot().status,'disconnected')
   assert.equal(f.server.connected,false)
-  assert.match(f.transport.snapshot().error!,/connection failed/)
+  assert.match(f.transport.snapshot().error!,/Notification subscription failed/)
+  assert.equal(f.transport.snapshot().stage, 'subscription')
   f.characteristic.notify(packet(0,[4095]))
   assert.equal(f.transport.snapshot().receivedSamples,0)
 })
@@ -186,4 +192,45 @@ test('disconnect during pending GATT connection cannot later reactivate receivin
   assert.equal(f.transport.snapshot().status,'disconnected')
   f.characteristic.notify(packet(0,[2048]))
   assert.equal(f.transport.snapshot().receivedSamples,0)
+})
+
+const c3Metadata = {
+  version: 2, board: 'esp32-c3',
+  pcf: { address: 72, bits: 8, inputChannel: 0, loopbackChannel: null, referenceMv: 3300, sampleRateHz: 100 },
+  ppg: { address: 87, bits: 18, sampleRateHz: 50, countsPerDacCode: 16, baselineSamples: 64 },
+}
+function frame(...bytes: number[]) { return new DataView(Uint8Array.from(bytes).buffer) }
+
+test('C3 uses status to switch modes, suppresses old epochs, and updates sensor health independently', async () => {
+  const f = fixture(json(c3Metadata), true)
+  await f.transport.connect()
+  assert.equal(f.transport.snapshot().stage, 'samples')
+  assert.equal(f.transport.snapshot().deviceState?.mode, 'analog')
+  f.characteristic.notify(frame(20, 0, 1, 5, 250, 250, 0, 1))
+  assert.equal(f.transport.capture()[0].kind, 'analog')
+  const analogCapture = f.transport.snapshot().captureId
+  await f.transport.setAcquisitionMode('ppg')
+  assert.equal(f.transport.snapshot().deviceState?.mode, 'ppg')
+  assert.equal(f.transport.snapshot().hardwareSampleRate, 50)
+  assert.equal(f.transport.snapshot().captureId, analogCapture + 1)
+  f.characteristic.notify(frame(21, 0, 1, 5, 250, 250, 0, 1))
+  assert.equal(f.transport.capture().length, 0)
+  f.characteristic.notify(frame(90, 0, 1, 10, 1, 2, 3, 4, 5, 1))
+  assert.equal(f.transport.capture()[0].timeSeconds, 0)
+  assert.equal(f.transport.capture()[0].kind, 'ppg')
+  f.setSensorHealth(0, 2)
+  await f.transport.refreshDeviceStatus()
+  assert.equal(f.transport.snapshot().deviceState?.pcf, 'missing')
+  assert.equal(f.transport.snapshot().receivedSamples, 1)
+})
+
+test('C3 missing metadata fails safely and GATT discovery is diagnosed separately', async () => {
+  const noMetadata = fixture(null, true)
+  await noMetadata.transport.connect()
+  assert.equal(noMetadata.transport.snapshot().stage, 'metadata')
+  assert.equal(noMetadata.characteristic.started, 0)
+  const noService = fixture()
+  noService.server.getPrimaryService = async () => { throw new Error('missing service') }
+  await noService.transport.connect()
+  assert.equal(noService.transport.snapshot().stage, 'service')
 })

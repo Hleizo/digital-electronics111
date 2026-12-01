@@ -11,7 +11,14 @@ export const PAGES = [
 ] as const
 export type PagePath = typeof PAGES[number]['path']
 const eventName = 'bioscope:navigate'
-const pathname = () => window.location.pathname.replace(/\/+$/, '') || '/'
+const basePath = import.meta.env.BASE_URL.replace(/\/$/, '')
+
+function routePath(path: string) {
+  const local = path === basePath || path.startsWith(`${basePath}/`) ? path.slice(basePath.length) : path
+  return local.replace(/\/+$/, '') || '/'
+}
+
+const pathname = () => routePath(window.location.pathname)
 function subscribe(listener: () => void) {
   window.addEventListener('popstate', listener)
   window.addEventListener(eventName, listener)
@@ -27,11 +34,12 @@ export function usePage() {
   return path
 }
 export function PageLink({ href, onClick, ...props }: AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) {
-  return <a {...props} href={href} onClick={event => {
+  const destination = href.startsWith('/') && !href.startsWith('//') ? basePath + href : href
+  return <a {...props} href={destination} onClick={event => {
     onClick?.(event)
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || props.target || props.download !== undefined) return
-    const target = new URL(href, window.location.href)
-    if (target.origin !== window.location.origin || target.hash || !PAGES.some(page => page.path === target.pathname)) return
+    const target = new URL(destination, window.location.href)
+    if (target.origin !== window.location.origin || target.hash || !PAGES.some(page => page.path === routePath(target.pathname))) return
     event.preventDefault()
     if (target.href === window.location.href) { window.scrollTo({ top: 0, behavior: 'instant' }); return }
     window.history.pushState(null, '', target.pathname + target.search)

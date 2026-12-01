@@ -82,12 +82,16 @@ export class AnalogAcquisition {
 
   /** Only received, validated measurements enter hardware mode. No signal model
    * evaluation or synthesized samples are used to fill packet gaps. */
-  ingestHardware(samples: readonly { timeSeconds: number; voltage: number; raw: number }[], sampleRate = 100) {
+  ingestHardware(samples: readonly { timeSeconds: number; voltage: number; raw: number }[], sampleRate = 100, rawBits = 12) {
     if (this.inputSource !== 'hardware') return
     validateSampleRate(sampleRate)
+    if (!Number.isInteger(rawBits) || rawBits < 1 || rawBits > 16) throw new RangeError('Invalid hardware ADC resolution')
+    const maximumCode = 2 ** rawBits - 1
+    for (const sample of samples) {
+      if (!Number.isFinite(sample.timeSeconds) || sample.timeSeconds < 0 || !Number.isFinite(sample.voltage) || !Number.isInteger(sample.raw) || sample.raw < 0 || sample.raw > maximumCode) throw new RangeError('Invalid hardware measurement')
+    }
     this.hardwareSampleRate = sampleRate
     for (const sample of samples) {
-      if (!Number.isFinite(sample.timeSeconds) || sample.timeSeconds < 0 || !Number.isFinite(sample.voltage) || !Number.isInteger(sample.raw) || sample.raw < 0 || sample.raw > 4095) throw new RangeError('Invalid hardware measurement')
       if (this.samples.size && sample.timeSeconds <= this.hardwareLatestTime) continue
       this.samples.push(sample.timeSeconds, sample.voltage)
       this.latestRaw = sample.raw

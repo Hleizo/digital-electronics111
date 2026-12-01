@@ -24,7 +24,8 @@ export function Settings({ sections }: { sections: ('source' | 'signal' | 'adc' 
 }
 export function Transport() {
   const s = useBioScope()
-  return <div className="lab-transport"><AcquisitionControls compact status={s.acquisition.status} available={!s.hardwareMode} onStart={s.start} onPause={s.pause} onReset={s.reset} />{s.hardwareMode && <PageLink className="quiet-link" href="/hardware">Manage ESP32 input ↗</PageLink>}</div>
+  const optical = s.bluetooth.snapshot.deviceState?.mode.startsWith('ppg')
+  return <div className="lab-transport"><AcquisitionControls compact status={s.acquisition.status} available={!s.hardwareMode} onStart={s.start} onPause={s.pause} onReset={s.reset} />{s.hardwareMode && <PageLink className="quiet-link" href="/hardware">{optical ? 'View optical PPG in Hardware ↗' : 'Manage ESP32 input ↗'}</PageLink>}</div>
 }
 export function Scope({ stage, notices = true }: { stage: 'analog' | 'adc' | 'dac'; notices?: boolean }) {
   const s = useBioScope()

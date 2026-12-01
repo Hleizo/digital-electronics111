@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { AnalogAcquisition } from '../core/signal'
 import type { AcquisitionStatus, DashboardConfig } from '../types'
 import type { Esp32Bluetooth, HardwareStatus } from '../services/bluetooth'
+import type { AnalogHardwareSample } from '../services/bluetooth/types'
 import { subscribeFrame } from '../utils/frameLoop'
 
 export function useAnalogAcquisition(config: DashboardConfig, bluetooth?: Esp32Bluetooth, hardware?: HardwareStatus) {
@@ -28,13 +29,24 @@ export function useAnalogAcquisition(config: DashboardConfig, bluetooth?: Esp32B
 
   useEffect(() => {
     if (config.mode !== 'esp32' || !bluetooth) return
-    return bluetooth.onSamples(samples => {
+    let captureId = bluetooth.snapshot().captureId
+    const unsubscribeStatus = bluetooth.subscribe(() => {
+      const next = bluetooth.snapshot().captureId
+      if (captureId === next) return
+      captureId = next
+      reset()
+    })
+    const unsubscribeSamples = bluetooth.onSamples(samples => {
       if (engine.inputSource !== 'hardware') return
-      engine.ingestHardware(samples, bluetooth.snapshot().hardwareSampleRate)
+      const analog = samples.filter((sample): sample is AnalogHardwareSample => 'raw' in sample)
+      if (!analog.length) return
+      const { hardwareSampleRate, metadata } = bluetooth.snapshot()
+      engine.ingestHardware(analog, hardwareSampleRate, metadata?.version === 2 ? metadata.pcf.bits : 12)
       packetArrival.current = performance.now()
       setStatus('live')
     })
-  }, [config.mode, bluetooth, engine])
+    return () => { unsubscribeStatus(); unsubscribeSamples() }
+  }, [config.mode, bluetooth, engine, reset])
 
   useEffect(() => {
     if (config.mode === 'esp32' && hardware?.status !== 'connected') setStatus(engine.active ? 'paused' : 'idle')

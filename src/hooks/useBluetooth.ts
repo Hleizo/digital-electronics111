@@ -10,7 +10,13 @@ export function useBluetooth(mode: OperatingMode) {
     let previous = client.snapshot()
     const unsubscribe = client.subscribe(() => {
       const next = client.snapshot()
-      if (next.status !== previous.status || next.error !== previous.error || next.deviceName !== previous.deviceName || next.voltageSource !== previous.voltageSource) { setSnapshot(next); setNow(performance.now()) }
+      if (next.status !== previous.status || next.stage !== previous.stage || next.error !== previous.error ||
+          next.controlError !== previous.controlError || next.deviceName !== previous.deviceName ||
+          next.metadata !== previous.metadata || next.deviceState !== previous.deviceState ||
+          next.pendingMode !== previous.pendingMode || next.captureId !== previous.captureId) {
+        setSnapshot(next)
+        setNow(performance.now())
+      }
       previous = next
     })
     return () => { unsubscribe(); client.disconnect() }
@@ -24,7 +30,12 @@ export function useBluetooth(mode: OperatingMode) {
     }, 250)
     return () => window.clearInterval(timer)
   }, [mode, client])
+  useEffect(() => {
+    if (snapshot.status !== 'connected' || snapshot.metadata?.version !== 2) return
+    const timer = window.setInterval(() => void client.refreshDeviceStatus(), 1000)
+    return () => window.clearInterval(timer)
+  }, [client, snapshot.status, snapshot.metadata])
   const ageSeconds = snapshot.lastPacketAt === null ? null : Math.max(0, (now - snapshot.lastPacketAt) / 1000)
   const sampleAge = snapshot.lastSampleAt === null ? Infinity : (now - snapshot.lastSampleAt) / 1000
-  return { client, snapshot, ageSeconds, receiving: snapshot.status === 'connected' && sampleAge < 1, support: getBluetoothSupport() }
+  return { client, snapshot, ageSeconds, receiving: snapshot.status === 'connected' && !snapshot.pendingMode && sampleAge < 1, support: getBluetoothSupport() }
 }

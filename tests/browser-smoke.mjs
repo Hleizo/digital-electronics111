@@ -69,12 +69,39 @@ const instrumentation = `
   window.requestAnimationFrame=fn=>{let id;id=raf(t=>{window.probe.pendingFrames.delete(id);fn(t)});window.probe.pendingFrames.add(id);return id};
   window.cancelAnimationFrame=id=>{window.probe.pendingFrames.delete(id);return cancel(id)};
   for(const method of ['clearRect','arc']) {const original=CanvasRenderingContext2D.prototype[method];CanvasRenderingContext2D.prototype[method]=function(...args){if(method==='arc'&&!window.probe.capturePoints)return original.apply(this,args);const id=this.canvas.closest('.scope-panel')?.getAttribute('aria-labelledby');if(id){if(method==='clearRect'){window.probe.frames[id]=(window.probe.frames[id]||0)+1;window.probe.points[id]=[]}else if(window.probe.points[id]?.length<22000)window.probe.points[id].push([args[0],args[1]])}return original.apply(this,args)}};
-  const UUID={service:'9d2f0001-7d9a-4b6f-8c20-1a5d3e700001',data:'9d2f0002-7d9a-4b6f-8c20-1a5d3e700001',metadata:'9d2f0003-7d9a-4b6f-8c20-1a5d3e700001'};
-  const fixture={requests:0,starts:0,calibrated:false,device:null,data:null,interval:null};
-  fixture.metadata=()=>({version:1,sampleRateHz:100,rawBits:12,adcPin:34,attenuationDb:11,calibrated:true,source:'Explicit mock eFuse calibration',points:[[0,100],[4095,2800]]});
-  class Characteristic extends EventTarget {constructor(metadata=false){super();this.metadata=metadata}async startNotifications(){fixture.starts++;return this}async readValue(){if(!fixture.calibrated)throw Error('No metadata fixture');const bytes=new TextEncoder().encode(JSON.stringify(fixture.metadata()));return new DataView(bytes.buffer)}notify(value){this.value=value;this.dispatchEvent(new Event('characteristicvaluechanged'))}}
-  const adapter={async requestDevice(options){fixture.requests++;if(options.filters[0].services[0]!==UUID.service)throw Error('Wrong service UUID');const device=new EventTarget();device.name='BioScope-ESP32 SOFTWARE MOCK';const data=new Characteristic(),metadata=new Characteristic(true);const server={connected:false,async connect(){this.connected=true;return this},disconnect(){this.connected=false;device.dispatchEvent(new Event('gattserverdisconnected'))},async getPrimaryService(uuid){if(uuid!==UUID.service)throw Error('Wrong UUID');return{async getCharacteristic(id){if(id===UUID.data)return data;if(id===UUID.metadata)return metadata;throw Error('Unknown characteristic')}}}};device.gatt=server;fixture.device=device;fixture.data=data;return device},async getAvailability(){return true}};
+  const UUID={service:'9d2f0001-7d9a-4b6f-8c20-1a5d3e700001',data:'9d2f0002-7d9a-4b6f-8c20-1a5d3e700001',metadata:'9d2f0003-7d9a-4b6f-8c20-1a5d3e700001',control:'9d2f0004-7d9a-4b6f-8c20-1a5d3e700001',status:'9d2f0005-7d9a-4b6f-8c20-1a5d3e700001'};
+  const fixture={requests:0,starts:0,calibrated:false,c3:false,mode:1,epoch:1,pcf:2,ppg:2,device:null,data:null,interval:null};
+  fixture.metadata=()=>fixture.c3
+    ? {version:2,board:'esp32-c3',pcf:{address:72,bits:8,inputChannel:0,loopbackChannel:2,referenceMv:3300,sampleRateHz:100},ppg:{address:87,bits:18,sampleRateHz:50,countsPerDacCode:16,baselineSamples:64}}
+    : {version:1,sampleRateHz:100,rawBits:12,adcPin:34,attenuationDb:11,calibrated:true,source:'Explicit mock eFuse calibration',points:[[0,100],[4095,2800]]};
+  class Characteristic extends EventTarget {
+    constructor(id){super();this.id=id}
+    async startNotifications(){fixture.starts++;return this}
+    async readValue(){
+      if(this.id===UUID.status)return new DataView(Uint8Array.of(fixture.mode,fixture.epoch,fixture.pcf,fixture.ppg).buffer);
+      if(!fixture.c3&&!fixture.calibrated)throw Error('No metadata fixture');
+      const bytes=new TextEncoder().encode(JSON.stringify(fixture.metadata()));return new DataView(bytes.buffer);
+    }
+    async writeValueWithResponse(value){if(this.id===UUID.control){fixture.mode=value[0];fixture.epoch=(fixture.epoch+1)&63}}
+    notify(value){this.value=value;this.dispatchEvent(new Event('characteristicvaluechanged'))}
+  }
+  const adapter={
+    async requestDevice(options){
+      fixture.requests++;
+      if(options.filters[0].services[0]!==UUID.service)throw Error('Wrong service UUID');
+      const device=new EventTarget();
+      device.name=fixture.c3?'BioScope-ESP32-C3 SOFTWARE MOCK':'BioScope-ESP32 SOFTWARE MOCK';
+      const data=new Characteristic(UUID.data);
+      const server={connected:false,async connect(){this.connected=true;return this},disconnect(){this.connected=false;device.dispatchEvent(new Event('gattserverdisconnected'))},async getPrimaryService(uuid){
+        if(uuid!==UUID.service)throw Error('Wrong UUID');
+        return {async getCharacteristic(id){if(id===UUID.data)return data;if(id===UUID.metadata||fixture.c3&&(id===UUID.control||id===UUID.status))return new Characteristic(id);throw Error('Unknown characteristic')}};
+      }};
+      device.gatt=server;fixture.device=device;fixture.data=data;return device;
+    },
+    async getAvailability(){return true}
+  };
   fixture.send=(first,values)=>{const v=new DataView(new ArrayBuffer(4+values.length*2));v.setUint16(0,first,true);v.setUint8(2,values.length);values.forEach((raw,i)=>v.setUint16(4+2*i,raw,true));fixture.data.notify(v)};
+  fixture.sendC3=(first,records)=>fixture.data.notify(new DataView(Uint8Array.of(first&255,first>>8,records.length,fixture.epoch*4+fixture.mode,...records.flat()).buffer));
   fixture.malformed=()=>fixture.data.notify(new DataView(new ArrayBuffer(3)));
   fixture.disconnect=()=>fixture.device.gatt.disconnect();
   window.bleFixture=fixture;

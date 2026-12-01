@@ -1,52 +1,110 @@
 import { useEffect, useRef, useState } from 'react'
 import type { useBluetooth } from '../../hooks/useBluetooth'
+import { CONNECTION_STAGES } from '../../services/bluetooth'
+import type { C3Mode, HardwareSample } from '../../services/bluetooth'
 import { MeasurementCard } from '../MeasurementCard'
 import { StatusIndicator } from '../StatusIndicator'
+import { SelectControl } from '../controls/SelectControl'
 import './hardware.css'
 
 interface Props {
   bluetooth: ReturnType<typeof useBluetooth>
-  raw: number | null
-  voltage: number | null
+  latest: HardwareSample | undefined
   renderFps: number
   onConnect: () => void
 }
 
-export function HardwarePanel({ bluetooth, raw, voltage, renderFps, onConnect }: Props) {
+const modeOptions: { value: C3Mode; label: string }[] = [
+  { value: 'analog', label: 'PCF8591 ADC/DAC' },
+  { value: 'ppg', label: 'MAX30102 live PPG' },
+  { value: 'ppg-dac', label: 'PPG to PCF8591 DAC' },
+]
+
+export function HardwarePanel({ bluetooth, latest, renderFps, onConnect }: Props) {
   const { snapshot: data, support, ageSeconds, receiving, client } = bluetooth
   const [notificationHz, setNotificationHz] = useState(0)
-  const previous = useRef({ count: data.notificationCount, time: performance.now() })
+  const previous = useRef({ captureId: data.captureId, count: data.notificationCount, time: performance.now() })
   useEffect(() => {
-    const now = performance.now(), elapsed = (now - previous.current.time) / 1000
-    if (elapsed >= 1) {
-      setNotificationHz(Math.max(0, (data.notificationCount - previous.current.count) / elapsed))
-      previous.current = { count: data.notificationCount, time: now }
+    const now = performance.now()
+    const elapsed = (now - previous.current.time) / 1000
+    if (data.captureId !== previous.current.captureId || elapsed >= 1) {
+      setNotificationHz(data.captureId === previous.current.captureId ? Math.max(0, (data.notificationCount - previous.current.count) / elapsed) : 0)
+      previous.current = { captureId: data.captureId, count: data.notificationCount, time: now }
     }
-  }, [data.notificationCount, ageSeconds])
-  return <section className="hardware-panel" aria-labelledby="hardware-title">
-    <section className="hardware-connection" aria-labelledby="hardware-title"><span className="section-index">01 / DEVICE CONNECTION</span>
-    <div className="hardware-heading"><h3 id="hardware-title">Establish the link.</h3><StatusIndicator label={data.status} tone={data.status === 'connected' ? 'cyan' : 'neutral'} /></div>
-    <p className="hardware-introduction">Classic ESP32 · GPIO34 / ADC1 · BLE GATT. Connection begins only when you select a device.</p>
-    <div className="hardware-actions"><button className="primary-button" type="button" disabled={!support.supported || data.status !== 'disconnected'} onClick={onConnect}>{data.status === 'connecting' ? 'Selecting / connecting…' : 'Connect ESP32'}</button><button className="secondary-button" type="button" disabled={data.status === 'disconnected'} onClick={() => client.disconnect()}>Disconnect ESP32</button></div>
-    <p className="hardware-device">Device: <strong>{data.deviceName ?? 'None selected'}</strong> · <StatusIndicator label={receiving ? 'Receiving' : 'Not receiving'} tone={receiving ? 'green' : 'amber'} /></p>
-    {!support.supported && <p className="hardware-message" role="status">{support.message}</p>}
-    {data.error && <p className="hardware-message" role="status">{data.error}</p>}
-    {data.status === 'connected' && !receiving && <p className="hardware-message" role="status">{data.lastPacketAt === null ? 'No data received. Verify firmware, notification subscription and the advertised service UUID.' : 'No fresh data received. The last capture is frozen; check the ESP32 and BLE link.'}</p>}
-    </section><section className="hardware-acquisition" aria-labelledby="hardware-acquisition-title"><span className="section-index">02 / LIVE ACQUISITION</span><div className="hardware-heading"><h3 id="hardware-acquisition-title">Read what arrives.</h3><span className="acquisition-provenance">{data.receivedSamples > 0 ? 'RECEIVED DATA / CURRENT OR LAST SESSION' : 'AWAITING FIRST SAMPLE'}</span></div>
-    <p className="hardware-calibration">{data.approximateVoltage ? 'APPROXIMATE VOLTAGE — ' : 'DEVICE CALIBRATION — '}{data.voltageSource}. Hardware ADC: 12-bit counts, 0–4095. Educational output: selected 4 or 8 bits. ESP32 internal ADC Vref is not a 3.3 V input full-scale reference.</p>
-    {data.calibrationMessage && <p className="hardware-footnote">{data.calibrationMessage}</p>}
-    <div className="hardware-values">
-      <MeasurementCard label="Raw hardware ADC" value={raw} detail="Original 12-bit count · never replaced" accent="green" />
-      <MeasurementCard label="Hardware voltage estimate" value={voltage?.toFixed(4) ?? null} unit="V" detail={data.approximateVoltage ? 'Approximate · attenuation-dependent' : 'Device-provided calibration lookup'} accent="green" />
-      <MeasurementCard label="Hardware sample rate" value={data.hardwareSampleRate} unit="Sa/s" detail="Nominal device acquisition rate" />
-      <MeasurementCard label="BLE notification rate" value={notificationHz.toFixed(1)} unit="Hz" detail="Measured arrivals · target ~25 Hz" />
-      <MeasurementCard label="Browser rendering rate" value={renderFps.toFixed(0)} unit="FPS" detail="Measured rAF cycles · separate from sampling" />
-      <MeasurementCard label="Received samples" value={data.receivedSamples.toLocaleString()} detail="Accepted samples this connection" />
-      <MeasurementCard label="Packet loss events" value={data.gapEvents.toLocaleString()} detail="Detected sequence discontinuities" warning={data.lostSamples > 0} accent="amber" />
-      <MeasurementCard label="Missing samples" value={data.lostSamples.toLocaleString()} detail="Exact missing sequence slots · not packet count" warning={data.lostSamples > 0} accent="amber" />
-      <MeasurementCard label="Last packet age" value={ageSeconds?.toFixed(2) ?? null} unit="s" detail="Browser arrival age · not BLE latency" />
-    </div>
-    <p className="hardware-footnote">Invalid packets: {data.invalidPackets} · Duplicate / old packets: {data.duplicatePackets}. No generated waveform is used in this mode. Lines only connect received voltage estimates; gaps remain visible. Browser DAC output is calculated software output, separate from any optional physical GPIO25 voltage.</p>
+  }, [data.captureId, data.notificationCount, ageSeconds])
+
+  const c3 = data.metadata?.version === 2 ? data.metadata : null
+  const sensors = data.deviceState
+  const mode = sensors?.mode
+  const optical = latest && 'red' in latest ? latest : null
+  const analog = latest && 'raw' in latest ? latest : null
+  const dac = latest?.dac
+  const pcfNeeded = mode === 'analog' || mode === 'ppg-dac'
+  const maxNeeded = mode === 'ppg' || mode === 'ppg-dac'
+  const sensorFault = (pcfNeeded && sensors?.pcf !== 'ready') || (maxNeeded && sensors?.ppg !== 'ready')
+  const transferFault = (pcfNeeded && sensors?.pcf === 'I²C transfer failed') || (maxNeeded && sensors?.ppg === 'I²C transfer failed')
+  return <div className="hardware-panel">
+    <section className="hardware-connection" aria-labelledby="hardware-title">
+      <span className="section-index">01 / DEVICE CONNECTION</span>
+      <div className="hardware-heading"><h3 id="hardware-title">Establish the link.</h3><StatusIndicator label={data.status} tone={data.status === 'connected' ? 'cyan' : 'neutral'} /></div>
+      <p className="hardware-introduction">ESP32-C3 with PCF8591 and MAX30102, or a classic BioScope ESP32.</p>
+      <div className="hardware-actions">
+        <button className="primary-button" type="button" disabled={!support.supported || data.status !== 'disconnected'} onClick={onConnect}>{data.status === 'connecting' ? 'Connecting…' : 'Connect ESP32'}</button>
+        <button className="secondary-button" type="button" disabled={data.status === 'disconnected'} onClick={() => client.disconnect()}>Disconnect ESP32</button>
+      </div>
+      <p className="hardware-device">Device <strong>{data.deviceName ?? 'None selected'}</strong> · <StatusIndicator label={receiving ? 'Receiving' : 'Not receiving'} tone={receiving ? 'green' : 'amber'} /></p>
+      {!support.supported && <p className="hardware-message" role="status">{support.message}</p>}
+      {data.error ? <p className="hardware-message" role="status"><strong>{CONNECTION_STAGES[data.stage]}.</strong> {data.error}</p>
+        : data.status === 'connecting' ? <p className="hardware-footnote" role="status">{CONNECTION_STAGES[data.stage]}…</p>
+        : data.status === 'connected' && <p className="hardware-footnote">BLE connected. Service discovered. Notifications subscribed.</p>}
+      {c3 && sensors && <div className="hardware-sensors">
+        <SelectControl label="Acquisition mode" value={data.pendingMode ?? sensors.mode} options={modeOptions}
+          disabled={data.status !== 'connected' || data.pendingMode !== null} onChange={value => void client.setAcquisitionMode(value as C3Mode)} />
+        <p className="hardware-footnote">Sensor status · PCF8591 (0x{c3.pcf.address.toString(16)}) <strong>{sensors.pcf}</strong> · MAX30102 (0x57) <strong>{sensors.ppg}</strong></p>
+      </div>}
+      {data.pendingMode && <p className="hardware-footnote" role="status">Waiting for the ESP32-C3 to confirm the mode change…</p>}
+      {data.controlError && <p className="hardware-message" role="status">{data.controlError}</p>}
+      {data.status === 'connected' && sensorFault && <p className="hardware-message" role="status">
+        <strong>{transferFault ? 'Sensor transfer.' : 'Sensor initialization.'}</strong> Check the status above for the selected mode. Verify I²C power, wiring, address, and the boot log in Serial Monitor.
+      </p>}
+      {data.status === 'connected' && !receiving && !data.pendingMode && <p className="hardware-footnote" role="status">
+        <strong>Sample reception.</strong> {data.lastSampleAt === null ? 'Waiting for the first valid sample. If this persists, check the sensor status and Serial Monitor.' : 'The stream is stale. The last capture is frozen.'}
+      </p>}
     </section>
-  </section>
+    <section className="hardware-acquisition" aria-labelledby="hardware-acquisition-title">
+      <span className="section-index">02 / LIVE ACQUISITION</span>
+      <div className="hardware-heading"><h3 id="hardware-acquisition-title">Read what arrives.</h3><span className="acquisition-provenance">{data.receivedSamples > 0 ? 'RECEIVED DATA / CURRENT OR LAST CAPTURE' : 'AWAITING FIRST SAMPLE'}</span></div>
+      {mode === 'ppg' || mode === 'ppg-dac' ? <p className="hardware-calibration">MAX30102 red and infrared PPG · 18-bit digital optical counts.</p>
+        : c3 ? <p className="hardware-calibration">PCF8591 AIN{c3.pcf.inputChannel} · 8-bit hardware codes, 0–255 · {data.voltageSource}. AIN voltage is a code-derived estimate.</p>
+        : data.status === 'connected' || analog ? <p className="hardware-calibration">{data.approximateVoltage ? 'APPROXIMATE VOLTAGE' : 'DEVICE CALIBRATION'} · {data.voltageSource}. Classic ESP32 ADC codes, 0–4095.</p> : null}
+      {data.calibrationMessage && <p className="hardware-footnote">{data.calibrationMessage}</p>}
+      {c3 && pcfNeeded && <p className="hardware-footnote">Physical AOUT conversion · reference {(c3.pcf.referenceMv / 1000).toFixed(3)} V · {c3.pcf.loopbackChannel === null ? 'loopback disabled' : `AOUT readback on AIN${c3.pcf.loopbackChannel}`}.
+        {mode === 'ppg-dac' && ` IR scaled around code 128 · ${c3.ppg.countsPerDacCode} counts/code · baseline averaging factor ${c3.ppg.baselineSamples}.`}</p>}
+      <div className="hardware-values">
+        {maxNeeded ? <>
+          <MeasurementCard label="Red PPG" value={optical?.red ?? null} unit="counts" detail="Original MAX30102 FIFO reading" accent="amber" />
+          <MeasurementCard label="Infrared PPG" value={optical?.infrared ?? null} unit="counts" detail="Original MAX30102 FIFO reading" accent="green" />
+        </> : <>
+          <MeasurementCard label="Raw hardware ADC" value={analog?.raw ?? null} detail={c3 ? 'PCF8591 · original 8-bit code' : 'Original ADC code'} accent="green" />
+          <MeasurementCard label="Hardware voltage estimate" value={analog?.voltage.toFixed(4) ?? null} unit="V" detail={c3 ? 'Input estimate from the configured reference' : data.approximateVoltage ? 'Approximate · attenuation-dependent' : 'Device-provided calibration lookup'} accent="green" />
+        </>}
+        {c3 && pcfNeeded && <>
+          <MeasurementCard label="DAC code written" value={dac?.code ?? null} detail="Acknowledged by the PCF8591 over I²C" accent="purple" />
+          <MeasurementCard label="Predicted AOUT" value={dac?.predictedVoltage.toFixed(4) ?? null} unit="V" detail="Nominal PCF8591 transfer · code × Vref / 256" accent="purple" />
+          {c3.pcf.loopbackChannel !== null && <>
+            <MeasurementCard label="AOUT loopback ADC" value={dac?.loopbackRaw ?? null} detail={`Physical AOUT re-sampled on AIN${c3.pcf.loopbackChannel}`} accent="cyan" />
+            <MeasurementCard label="Measured AOUT estimate" value={dac?.loopbackVoltageEstimate?.toFixed(4) ?? null} unit="V" detail="Voltage estimated from the actual loopback code" accent="cyan" />
+          </>}
+        </>}
+        <MeasurementCard label="Hardware sample rate" value={data.deviceName ? data.hardwareSampleRate : null} unit="Sa/s" detail="Nominal device acquisition rate" />
+        <MeasurementCard label="BLE notification rate" value={notificationHz.toFixed(1)} unit="Hz" detail="Measured arrivals" />
+        {!maxNeeded && <MeasurementCard label="Browser rendering rate" value={renderFps.toFixed(0)} unit="FPS" detail="Separate from device sampling" />}
+        <MeasurementCard label="Received samples" value={data.receivedSamples.toLocaleString()} detail="Accepted samples for this capture" />
+        <MeasurementCard label="Packet loss events" value={data.gapEvents.toLocaleString()} detail="Detected sequence discontinuities" warning={data.lostSamples > 0} accent="amber" />
+        <MeasurementCard label="Missing samples" value={data.lostSamples.toLocaleString()} detail="Slots missing from the received sequence" warning={data.lostSamples > 0} accent="amber" />
+        <MeasurementCard label="Last packet age" value={ageSeconds?.toFixed(2) ?? null} unit="s" detail="Time since the browser received a packet" />
+      </div>
+      <p className="hardware-footnote">Invalid packets {data.invalidPackets} · Duplicate / old packets {data.duplicatePackets}.</p>
+    </section>
+  </div>
 }

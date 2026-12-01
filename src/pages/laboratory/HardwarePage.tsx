@@ -1,16 +1,58 @@
 import { useBioScope } from '../../context/BioScopeContext'
 import { HardwarePanel } from '../../components/hardware/HardwarePanel'
+import { HardwareScope } from '../../components/hardware/HardwareScope'
+import type { HardwareTrace } from '../../components/hardware/HardwareScope'
 import { PageLink } from '../../navigation/router'
 import { LabHeading, Scope } from './shared'
 
+const analogVoltage: HardwareTrace[] = [{ label: 'AIN voltage estimate', accent: 'green', value: sample => 'voltage' in sample ? sample.voltage : null }]
+const analogCodes: HardwareTrace[] = [{ label: 'Hardware ADC code', accent: 'amber', step: true, value: sample => 'raw' in sample ? sample.raw : null }]
+const redCounts: HardwareTrace[] = [{ label: 'Red counts', accent: 'amber', value: sample => 'red' in sample ? sample.red : null }]
+const infraredCounts: HardwareTrace[] = [{ label: 'IR counts', accent: 'green', value: sample => 'infrared' in sample ? sample.infrared : null }]
+const predictedAout: HardwareTrace[] = [{ label: 'Predicted AOUT', accent: 'purple', step: true, value: sample => sample.dac?.predictedVoltage ?? null }]
+const loopbackAout: HardwareTrace[] = [...predictedAout, { label: 'Measured AOUT estimate', accent: 'cyan', value: sample => sample.dac?.loopbackVoltageEstimate ?? null }]
+
 export function HardwarePage() {
   const s = useBioScope()
-  const hasCapture = s.hardwareMode && s.acquisition.engine.inputSource === 'hardware' && s.acquisition.engine.active
-  return <div className="lab-page hardware-page page-enter"><LabHeading number="05" label="HARDWARE INTERFACE" title="From simulation to reality.">Connect the instrument to a physical source. Observe real received samples as they pass through the same educational ADC and DAC chain.</LabHeading>
-    <HardwarePanel bluetooth={s.bluetooth} raw={s.hardwareMode ? s.acquisition.engine.latestRaw : null} voltage={s.hardwareMode ? s.sample?.voltage ?? null : null} renderFps={s.hardwareMode ? s.acquisition.renderFps : 0} onConnect={s.connect} />
-    <section className="hardware-visualization" aria-labelledby="hardware-visual-title" data-source={hasCapture ? 'hardware' : 'none'}><div className="hardware-visual-heading"><div><span className="section-index">03 / SIGNAL VISUALIZATION</span><h2 id="hardware-visual-title">A trace from the bench.</h2></div><span className="experiment-note">{hasCapture ? s.bluetooth.receiving ? 'RECEIVED HARDWARE DATA' : 'LAST RECEIVED CAPTURE · FROZEN' : 'NO HARDWARE SAMPLES'}</span></div>
-      {hasCapture ? <><div className="hardware-chain"><Scope stage="analog" /><Scope stage="adc" /><Scope stage="dac" /></div><p className="comparison-scale-note">The green trace joins received voltage estimates; it is not a measurement of the unseen waveform between samples. Missing slots remain gaps. ADC codes and browser DAC reconstruction are calculated from received data.</p></> : <div className="hardware-empty"><div className="waiting-graticule" aria-hidden="true"><span>V</span><i /><i /><i /><i /><b>INPUT / —</b><span>t</span></div><div><span className="section-index">INSTRUMENT STANDBY</span><h3>No signal received yet.</h3><p>Choose Connect ESP32 above to select a device. This area will show the incoming waveform, its actual ADC codes, and software DAC reconstruction after samples arrive.</p><p>Simulation data is never shown here as a hardware measurement.</p></div></div>}
+  const { client, snapshot, receiving } = s.bluetooth
+  const latest = s.hardwareMode ? client.capture().at(-1) : undefined
+  const hasCapture = latest !== undefined
+  const metadata = snapshot.metadata?.version === 2 ? snapshot.metadata : null
+  const ppg = latest?.kind === 'ppg' || latest?.kind === 'ppg-dac'
+  const physicalDac = latest?.kind === 'analog' || latest?.kind === 'ppg-dac'
+  const traceProps = { capture: client.capture, receiving, sampleRate: snapshot.hardwareSampleRate, windowSeconds: s.config.scope.timePerDivision * 10 }
+  const reference = metadata ? metadata.pcf.referenceMv / 1000 : 0
+
+  return <div className="lab-page hardware-page page-enter">
+    <LabHeading number="05" label="HARDWARE INTERFACE" title="From simulation to reality.">Connect an ESP32 over Bluetooth to view live optical PPG or follow an analog signal through the physical ADC and DAC.</LabHeading>
+    <HardwarePanel bluetooth={s.bluetooth} latest={latest} renderFps={s.hardwareMode ? s.acquisition.renderFps : 0} onConnect={s.connect} />
+    <section className="hardware-visualization" aria-labelledby="hardware-visual-title" data-source={hasCapture ? 'hardware' : 'none'}>
+      <div className="hardware-visual-heading"><div><span className="section-index">03 / SIGNAL VISUALIZATION</span><h2 id="hardware-visual-title">A trace from the bench.</h2></div><span className="experiment-note">{hasCapture ? receiving ? 'RECEIVED HARDWARE DATA' : 'LAST RECEIVED CAPTURE · FROZEN' : 'NO HARDWARE SAMPLES'}</span></div>
+      {metadata && hasCapture ? <>
+        <div className="hardware-chain" key={snapshot.captureId}>
+          {ppg ? <>
+            <HardwareScope {...traceProps} channel="01" title="MAX30102 red PPG" subtitle="Digital optical samples · autoscale" unit="Optical counts" upperLimit={262143} autoScale traces={redCounts} />
+            <HardwareScope {...traceProps} channel="02" title="MAX30102 infrared PPG" subtitle="Digital optical samples · autoscale" unit="Optical counts" upperLimit={262143} autoScale traces={infraredCounts} />
+          </> : <>
+            <HardwareScope {...traceProps} channel="01" title={`PCF8591 AIN${metadata.pcf.inputChannel}`} subtitle="Voltage estimated from actual ADC codes" unit="Voltage (V)" upperLimit={reference} traces={analogVoltage} />
+            <HardwareScope {...traceProps} channel="02" title="PCF8591 ADC codes" subtitle="Original 8-bit samples" unit="ADC code" upperLimit={255} traces={analogCodes} />
+          </>}
+          {physicalDac && <HardwareScope {...traceProps} channel="03" title="PCF8591 physical DAC" subtitle={metadata.pcf.loopbackChannel === null ? 'Predicted AOUT from acknowledged DAC writes' : 'Predicted AOUT and sampled physical loopback'} unit="Voltage (V)" upperLimit={reference} traces={metadata.pcf.loopbackChannel === null ? predictedAout : loopbackAout} />}
+        </div>
+        <p className="comparison-scale-note">{ppg ? 'Red and infrared traces show optical intensity in counts. The DAC, when enabled, outputs a scaled reconstruction of changes in the infrared counts.' : 'ADC codes come directly from the PCF8591. The AIN trace estimates voltage using the configured reference. View the educational ADC/DAC model in its laboratory pages.'} Missing slots remain gaps.</p>
+      </> : latest?.kind === 'classic' && s.acquisition.engine.active ? <>
+        <div className="hardware-chain"><Scope stage="analog" /><Scope stage="adc" /><Scope stage="dac" /></div>
+        <p className="comparison-scale-note">The classic ESP32 sends raw ADC counts. The first trace joins adjacent voltage estimates. The ADC and DAC plots use the educational software models.</p>
+      </> : <div className="hardware-empty"><div className="waiting-graticule" aria-hidden="true"><span>y</span><i /><i /><i /><i /><b>INPUT / —</b><span>t</span></div><div><span className="section-index">INSTRUMENT STANDBY</span><h3>No signal received yet.</h3><p>Choose Connect ESP32 above, then select BioScope-ESP32-C3. Live samples appear here after the browser subscribes.</p></div></div>}
     </section>
-    <section className="hardware-primer"><div><span className="section-index">PHYSICAL CONNECTION / CLASSIC ESP32</span><h2>A safe signal.<br />A shared ground.</h2><svg className="wiring-schematic" viewBox="0 0 440 170" role="img" aria-label="Potentiometer wiring: one end to board 3.3 volts, the other to ground, wiper to GPIO34 ADC1."><g fill="none" stroke="currentColor" strokeWidth="1.4"><path d="M45 28H142V48 M142 120V143H45 M154 84H330"/><rect x="131" y="48" width="22" height="72"/><path d="m169 74-15 10 15 10 M45 143v10m-10 0h20m-17 5h14m-11 5h8"/><circle cx="330" cy="84" r="3"/></g><g fill="currentColor" fontFamily="Consolas, monospace" fontSize="12"><text x="40" y="18">3.3 V</text><text x="174" y="128">10 kΩ POT</text><text x="252" y="71">GPIO34 / ADC1</text><text x="12" y="139">GND</text></g></svg></div><div><p>Use the included firmware on an original ESP32 DevKit. Connect a potentiometer between the board’s 3.3 V and GND, with its wiper on GPIO34. Never connect 5 V directly to an ESP32 input. Full potentiometer travel can exceed the ADC’s accurately measurable range.</p><p>Web Bluetooth needs a supported browser and HTTPS or a local development server. This educational prototype must not be connected to patients or medical electrodes.</p><p>The browser DAC graph is software reconstruction, separate from optional physical GPIO25 output. Calibration, packet loss and data freshness remain explicit above.</p><PageLink className="text-link" href="/signal">Continue in Signal Studio ↗</PageLink></div></section>
+    <section className="hardware-primer">
+      <div><span className="section-index">PHYSICAL CONNECTION / ESP32-C3</span><h2>A safe signal.<br />A shared ground.</h2></div>
+      <div>
+        <p>Check the board labels before wiring. The C3 sketches default to SDA on GPIO4 and SCL on GPIO5. Connect both modules to those same lines at 100 kHz and join all grounds. Verify both breakout power requirements and 3.3 V I²C levels before connecting.</p>
+        <p>Feed the PCF8591 input within its reference range. For physical DAC readback, wire AOUT to the dedicated AIN2 input and enable loopback in the C3 sketch. The MAX30102 supplies optical counts over I²C.</p>
+        <p>Open BioScope in Chrome or Edge over HTTPS or localhost with Bluetooth enabled.</p>
+        <PageLink className="text-link" href="/signal">Continue in Signal Studio ↗</PageLink>
+      </div>
+    </section>
   </div>
 }

@@ -1,85 +1,122 @@
-# BioScope ESP32 BLE reference firmware
+# BioScope ESP32-C3 hardware guide
 
-Target: **classic/original ESP32 DevKit (ESP32-WROOM-32 class)**, not an ESP32-S2, S3, C3, C6, or another variant. The sketch deliberately rejects a different SoC at compile time. It uses the Espressif Arduino core's bundled BLE GATT library, not Bluetooth Classic Serial or an extra BLE dependency.
+- [ESP32-C3 Arduino sketch](BioScopeESP32C3/BioScopeESP32C3.ino) for the PCF8591 and MAX30102
+- [Standalone I²C scanner](BioScopeI2CScanner/BioScopeI2CScanner.ino)
+- [Classic ESP32 reference sketch and guide](BioScopeESP32/README.md)
 
-## Wiring
+## Identify the board and modules
 
-Use a safe educational potentiometer, for example 10 kΩ:
+The expected development board is an ESP32-C3 SuperMini with native USB. Its exact vendor and revision are unconfirmed. Before wiring, match the USB connector, footprint, and **4**, **5**, **3.3/3V3**, and **G/GND** labels to your board's pinout. The sketch and scanner both default to **GPIO4 for SDA** and **GPIO5 for SCL**. These are GPIO numbers, so use the labels on the board and its pinout diagram to locate the pads. If your revision uses different available GPIOs, update `SDA_PIN` and `SCL_PIN` in both sketches. On the C3, GPIO2, GPIO8, and GPIO9 are strapping pins, and native USB uses GPIO18 and GPIO19. [SuperMini reference pinout](https://dl.artronshop.co.th/ESP32-C3%20SuperMini%20datasheet.pdf#page=2), [Espressif ESP32-C3 GPIO reference](https://docs.espressif.com/projects/esp-idf/en/latest/esp32c3/api-reference/peripherals/gpio.html)
 
-| Potentiometer terminal | Connect to |
-| --- | --- |
-| One outer terminal | Board 3.3 V |
-| Other outer terminal | Board GND |
-| Wiper | GPIO34 / ADC1 channel 6 |
+The optical board marked **HW-605** is consistent with a **MAX30102 red/infrared PPG breakout**. Confirm the seller's part listing and the exposed **VCC/VIN**, **GND**, **SDA**, and **SCL** labels. The scanner should find 7-bit address **0x57**, and the main sketch checks **PART_ID = 0x15** and reads back the configuration. Related MAX3010x parts share that address and ID, so the check confirms family compatibility. Module provenance or component marking is needed for positive identification. The bench setup reads optical intensity and provides no ECG, heart-rate, or oxygen-saturation result. [Analog Devices MAX30102 datasheet](https://www.analog.com/media/en/technical-documentation/data-sheets/max30102.pdf), [SparkFun MAX3010x library](https://github.com/sparkfun/SparkFun_MAX3010x_Sensor_Library)
 
-Never connect 5 V directly to an ESP32 GPIO. Follow the actual board's ADC electrical limits. The 3.3 V supply connection does **not** promise that the ADC accurately measures the entire potentiometer travel: the high end can saturate, and the low end has limitations. Do not connect this prototype directly to a patient or medical electrodes.
+## Wire the shared I²C bus
 
-## Build and upload
+Unplug USB while making connections. Read the printed labels on the two breakouts because header order and power circuits vary by revision.
 
-Open `BioScopeESP32/BioScopeESP32.ino` in Arduino IDE. Install **esp32 by Espressif Systems**, select **ESP32 Dev Module**, and choose the serial port belonging to the original ESP32 board. No external Arduino libraries are required. Reference core: **Arduino-ESP32 3.3.11**.
+| Connection | ESP32-C3 / bench | PCF8591 module | HW-605 breakout |
+| --- | --- | --- | --- |
+| Ground | **GND** and breadboard ground rail | **GND**. Use common ground for **AGND** if independently exposed. | **GND** |
+| Module power | **3V3** breadboard rail | **VCC**. If **VREF** is exposed and independent, connect it to the 3.3 V rail for this setup. | **VCC/VIN** only for a breakout verified to accept 3.3 V on that pin and support a 3.3 V host bus. |
+| Shared data | **GPIO4** (`SDA_PIN`) | **SDA** | **SDA** on the 3.3 V side |
+| Shared clock | **GPIO5** (`SCL_PIN`) | **SCL** | **SCL** on the 3.3 V side |
+| Analog input | Jumper to GND, then to 3V3 for an endpoint check, or the wiper of a 10 kΩ pot between GND and 3V3 | **AIN0** by default (`PCF_INPUT_CHANNEL = 0`) | — |
+| Physical DAC output | Optional high-impedance meter or oscilloscope input, with probe ground on the shared rail | **AOUT**. For browser readback, also jumper **AOUT → AIN2** and set `ENABLE_DAC_LOOPBACK = true` before upload. | — |
+| Optional optical pins | Leave unconnected | — | **INT** and any **IRD/RD** or other extra pads. Firmware polls the FIFO. |
 
-With Arduino CLI and that core installed, from the project directory:
+- Power the PCF8591 breakout at **3.3 V** and use a **100 kHz** bus. The PCF8591 chip supports 2.5–6 V, but a module powered at 5 V may pull SDA and SCL to 5 V. Keep the ESP32-C3 side pulled up to 3.3 V. [NXP PCF8591 datasheet](https://www.nxp.com/docs/en/data-sheet/PCF8591.pdf)
+- The bare MAX30102 requires **1.8 V logic supply** and a separate **3.3 V LED supply**. Confirm that your HW-605 supplies the sensor rails and supports the host-side voltage. If the breakout exposes only a 1.8 V bus, use a bidirectional I²C level shifter with the appropriate pull-ups on each side. Verify the breakout's regulator and pull-up wiring before tying it to the shared bus. With the modules powered individually, a meter can help identify their idle SDA/SCL pull-up voltage. For the assembled ESP32-C3 bus, both lines should idle near 3.3 V. If the bus has no pull-ups, add one pair of about 4.7 kΩ to 3V3 on the host side. [MAX30102 power and I²C specifications](https://www.analog.com/media/en/technical-documentation/data-sheets/max30102.pdf)
+- The PCF8591 responds at **0x48** with A2/A1/A0 low. If the scanner finds it at **0x49–0x4F**, verify the address straps and update `PCF_ADDRESS`. Straps A0/A1/A2 set the bus address. Analog input labels AIN0–AIN3 select conversion channels.
+- Input jumpers often connect board-mounted light, temperature, or trim-pot components. Remove the jumper for the channel you will drive externally and for the loopback channel if it has a jumper. Match the actual PCB schematic or continuity because layouts differ. If using an onboard trimmer, keep its verified jumper installed and change `PCF_INPUT_CHANNEL` to that channel. Leave AIN2 with only AOUT connected when using loopback. Some modules have an LED load on AOUT, which can affect the output. [Example module with different trim-pot wiring](https://docs.sunfounder.com/projects/umsk/en/latest/02_arduino/uno_lesson10_pcf8591.html)
+- Use a defined analog input between AGND and VREF for the analog demo. For the default sketch, `PCF_REFERENCE_MV = 3300` assumes the module ties VREF to VCC and AGND to GND. If you have a meter, enter the measured VREF-to-AGND value in millivolts. The browser still labels the converted voltage as an estimate.
 
-```sh
-arduino-cli compile --fqbn esp32:esp32:esp32 --build-path firmware/.build/default firmware/BioScopeESP32
-arduino-cli upload --fqbn esp32:esp32:esp32 --port YOUR_SERIAL_PORT firmware/BioScopeESP32
-arduino-cli monitor --port YOUR_SERIAL_PORT --config baudrate=115200
+## Install Arduino IDE and upload on the programming laptop
+
+1. Install **Arduino IDE 2**. In **File → Preferences → Additional Boards Manager URLs** add this stable Espressif index. [Arduino IDE download](https://www.arduino.cc/en/software), [Espressif installation guide](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html)
+
+   ```text
+   https://espressif.github.io/arduino-esp32/package_esp32_index.json
+   ```
+
+2. Open **Tools → Board → Boards Manager**. Search for **esp32 by Espressif Systems** and use version **4.0.0**. Keep that version if it is already installed. The C3 sketch uses the BLE API bundled with Arduino-ESP32.
+3. Open **Sketch → Include Library → Manage Libraries**. Install **SparkFun MAX3010x Pulse and Proximity Sensor Library**, version **1.1.2**, by SparkFun Electronics. It provides `MAX30105.h` for the MAX30102. The core supplies `Wire` and BLE. The scanner needs only the board core. [SparkFun library instructions](https://learn.sparkfun.com/tutorials/max30105-particle-and-pulse-ox-sensor-hookup-guide/using-the-sparkfun-max30105-arduino-library)
+4. Connect the C3 using a USB data cable. For the likely 4 MB SuperMini, choose **Tools → Board → esp32 → ESP32C3 Dev Module**, **Tools → USB CDC On Boot → Enabled**, and the default **4 MB** flash and partition settings. Choose the board's new **Tools → Port**. Use **USB CDC On Boot → Disabled** on a model whose USB connector uses a separate USB-to-UART bridge for Serial.
+5. Open [BioScopeI2CScanner.ino](BioScopeI2CScanner/BioScopeI2CScanner.ino), confirm its GPIOs, and click **Upload**. Open **Tools → Serial Monitor**, select **115200 baud** and **No line ending**, and press **RST** if you missed startup output. The scanner repeats every three seconds. With both default-address modules connected, expect **0x48** and **0x57**. For a missing address, verify power and the pin labels, then scan each module by itself.
+6. Open [BioScopeESP32C3.ino](BioScopeESP32C3/BioScopeESP32C3.ino) and check the top-of-file GPIO, address, analog channel, reference, and loopback settings. Click **Verify**, then **Upload**. Keep the sketch in a folder named `BioScopeESP32C3` when opening it directly in Arduino IDE. If native USB upload cannot connect, hold **BOOT**, tap **RST**, release **BOOT**, select the newly enumerated port, and retry. Tap **RST** after flashing if needed.
+7. Reopen **Serial Monitor** at **115200 baud**. Confirm the I²C detections, the MAX30102 part ID and initialization, and `Advertising BioScope-ESP32-C3`. With BLE disconnected, send **1** for the PCF8591, **2** for PPG, or **3** for PPG-to-DAC. Periodic lines print the current ADC or optical readings, the acknowledged DAC code and optional ADC loopback, and the BLE and notification state. For a predictable starting mode after testing, press **RST** to return to PCF8591 acquisition.
+
+### Windows board package paths with spaces
+
+If Arduino-ESP32 4.0.0 stops at **Linking everything together** with an error that names a truncated Windows profile path, launch Arduino IDE with a short path to the installed board packages. Close Arduino IDE first, choose an unused drive letter such as `R:`, and run these PowerShell commands.
+
+```powershell
+subst R: "$env:LOCALAPPDATA\Arduino15"
+$env:ARDUINO_DIRECTORIES_DATA = 'R:\'
+& "$env:ProgramFiles\Arduino IDE\Arduino IDE.exe"
 ```
 
-Select ESP32 mode in BioScope and press **Connect ESP32** in a supported browser. Choose **BioScope-ESP32**. The browser must subscribe to notifications to receive samples. On BLE disconnect the board restarts advertising; reconnect from the browser's explicit connection button.
+Verify and upload normally in that IDE window. After closing Arduino IDE, remove the temporary drive mapping with `subst R: /D` and close the PowerShell session. [Arduino-ESP32 4.0.0 Windows link recipe](https://github.com/espressif/arduino-esp32/blob/4.0.0/platform.txt)
 
-## Sampling and packet protocol
+## Demonstrate on the teammate's laptop
 
-ADC1 GPIO34 is read at a nominal **100 samples/s**, 12-bit raw counts **0–4095**, with Arduino `ADC_11db` attenuation (the corresponding current IDF enum is `ADC_ATTEN_DB_12`). Sampling uses `micros()` deadlines. Up to four contiguous readings are batched, so normal transmission is **25 notification requests/s**, at most 12 bytes each; a partial batch can be sent before a scheduler gap. Browser refresh rate is a separate quantity.
+1. Plug the already programmed C3 into a USB port for power. Turn on Bluetooth on the laptop, and close any other browser tab or app already connected to the board.
+2. Open [BioScope Hardware](https://hleizo.github.io/digital-electronics111/hardware/) in a supported desktop **Chrome** or **Edge** window. Click **Connect ESP32** and choose **BioScope-ESP32-C3** in the browser's Bluetooth chooser. The public page requires no sign-in. Your teammate only needs the browser, a Bluetooth adapter, and the powered board. [Chrome Web Bluetooth guide](https://developer.chrome.com/docs/capabilities/bluetooth)
+3. Start with **PCF8591 ADC/DAC**. Turn the verified potentiometer or use the two input-rail checks. Watch **Raw hardware ADC** and **DAC code written**. **Predicted AOUT** is calculated from the code. If the AOUT-to-AIN2 jumper and firmware option are enabled, the ADC re-samples the physical DAC and the site shows **AOUT loopback ADC** and **Measured AOUT estimate**.
+4. Choose **MAX30102 live PPG** in **Acquisition mode**. Rest a finger lightly and steadily on the optical sensor. Watch the **Red PPG** and **Infrared PPG** traces in optical counts. A flat or clipped trace can result from finger position, motion, ambient light, or module power. The optical counts stay in the Hardware page.
+5. Choose **PPG to PCF8591 DAC** to drive the PCF8591 AOUT from changes in infrared intensity. Look for the DAC code and, when wired and enabled, the physical loopback trace. **Disconnect ESP32** releases BLE. Select **Simulation** and open **Signal** to run the existing educational instruments.
 
-| Bytes | Type | Meaning |
+For local development or bench troubleshooting, run `npm ci`, `npm run build`, and `npm run preview -- --host localhost` in the project folder on the laptop running Chrome. Open `http://localhost:4173/hardware`. The live demonstration can run from a public HTTPS host without a local process, Arduino IDE, or VS Code.
+
+| Where the connection stops | Check |
+| --- | --- |
+| Device discovery | Use HTTPS or localhost and a supported browser with Bluetooth on. Power-cycle the C3, close any other connection, and check that Serial shows advertising. |
+| BLE connection | Bring the board near the laptop, disconnect other clients, and try the chooser again. |
+| Service discovery or firmware metadata | Verify the sketch and selected device name. Reconnect after resetting the board to load the correct GATT service. |
+| Notification subscription | Verify the matching sketch is advertising and reconnect. Serial should show `notifications=subscribed` after the browser subscribes. |
+| Sensor initialization or I²C transfer | Check the reported PCF8591/MAX30102 status, compare it with the Serial Monitor, and run the I²C scanner. Reset the board after correcting the wiring. |
+| Sample reception | Check the selected mode and the periodic Serial readings. A missing sensor, invalid packets, or interrupted notifications can leave the last capture frozen. |
+
+## Acquisition and BLE protocol
+
+| Mode ID | Source and nominal rate | Physical DAC behavior |
 | --- | --- | --- |
-| 0–1 | uint16 little-endian | First sample sequence number |
-| 2 | uint8 | Number of readings, 1–4 |
-| 3 | uint8 | Reserved flags; currently 0 |
-| 4 onward | uint16 little-endian per reading | Actual raw 12-bit ADC count |
+| 1 | PCF8591 single-ended ADC, **100 Sa/s**, 0–255 | Firmware discards the stale first ADC byte, sends the real next conversion, and copies that 8-bit code to AOUT. |
+| 2 | MAX30102 red and IR, **50 FIFO records/s**, 18-bit counts | Red/IR at 100 sensor samples/s with on-chip two-sample averaging, 411 µs pulse width. PCF8591 AOUT disabled. |
+| 3 | Same MAX30102 acquisition as mode 2 | Firmware estimates a slowly varying IR baseline and writes `clamp(128 + round((IR - baseline) / 16), 0, 255)` to AOUT. |
 
-Each reading increments the uint16 sequence, wrapping 65535 → 0. A connection starts a new sequence epoch. If acquisition misses a 10 ms slot, the firmware advances the sequence and sends no invented replacement reading. Packet-loss diagnostics in the browser can therefore include actual acquisition gaps as well as missed BLE data. Notifications are unacknowledged; the firmware's serial `notifyCalls` count is not a delivery guarantee. All data fits the default BLE notification payload; no large-MTU assumption is needed.
+In mode 3 the baseline starts at the first IR sample and updates by `baseline += (IR - baseline) / 64` before scaling each record. The DAC is centered at 128. Changes of roughly ±2,048 counts can clip, and the same unmodified red/IR counts still go to the browser. The formula maps optical count changes to an 8-bit word. The DAC's nominal voltage mapping is `code × VREF / 256`. A loopback estimate applies that scaling to the independent ADC code captured on the wired input. The educational pages display their own software-model output. [NXP transfer and settling specifications](https://www.nxp.com/docs/en/data-sheet/PCF8591.pdf), [MAX30102 FIFO and timing specifications](https://www.analog.com/media/en/technical-documentation/data-sheets/max30102.pdf)
 
-The UUID constants match the browser:
+| GATT item | UUID | Operation |
+| --- | --- | --- |
+| Service | `9d2f0001-7d9a-4b6f-8c20-1a5d3e700001` | In advertising payload |
+| Data | `9d2f0002-7d9a-4b6f-8c20-1a5d3e700001` | Notify |
+| Metadata | `9d2f0003-7d9a-4b6f-8c20-1a5d3e700001` | Read UTF-8 JSON |
+| Mode control | `9d2f0004-7d9a-4b6f-8c20-1a5d3e700001` | Acknowledged write of one mode byte |
+| Sensor status | `9d2f0005-7d9a-4b6f-8c20-1a5d3e700001` | Read four bytes in order `[mode, epoch, PCF health, MAX health]`. Health 0 means missing, 1 initialization failed, 2 ready, and 3 I²C transfer failed. |
 
-- Service: `9d2f0001-7d9a-4b6f-8c20-1a5d3e700001`
-- Notify data: `9d2f0002-7d9a-4b6f-8c20-1a5d3e700001`
-- Read-only calibration metadata: `9d2f0003-7d9a-4b6f-8c20-1a5d3e700001`
-
-## Calibration and voltage estimates
-
-The original ESP32's internal ADC reference is nominally around **1.1 V**, varies between chips, and is distinct from the input range after attenuation. It is not a 3.3 V reference. Espressif's Arduino ADC documentation lists an approximate measurable range of **150–3100 mV** for the original ESP32 at 11 dB; this is not a pin-safety rating or a guarantee of linear accuracy throughout that range. See the [Arduino ADC API](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/adc.html).
-
-When eFuse two-point or Vref calibration exists, the sketch creates an ESP-IDF line-fitting calibration handle for ADC1, the configured attenuation and 12-bit width. It produces 17 raw-to-millivolt knots with `adc_cali_raw_to_voltage()` and exposes them in the read-only metadata characteristic. The browser interpolates these knots. This conversion characterizes the **same raw reading**; it never pairs a second ADC measurement with a different raw sample. Factory calibration and knot interpolation still have noise, nonlinearity, attenuation and endpoint limitations; they are not laboratory calibration. See [Espressif's ADC calibration driver](https://docs.espressif.com/projects/esp-idf/en/v5.5.2/esp32/api-reference/peripherals/adc_calibration.html).
-
-If usable eFuse calibration is absent, metadata explicitly sets `calibrated:false`. The approximate fallback is `raw / 4095 × 3.1 V`, labelled approximate in the browser. The sketch does not falsely mark a guessed 1.1 V default reference as factory calibration.
-
-Metadata is UTF-8 JSON, at most 512 bytes:
+Firmware metadata examples use the actual addresses, rates, reference, and loopback selection compiled into the flash image.
 
 ```json
-{"version":1,"sampleRateHz":100,"rawBits":12,"adcPin":34,"attenuationDb":11,"calibrated":false,"source":"Approximate 11dB raw scaling","points":[]}
+{"version":2,"board":"esp32-c3","pcf":{"address":72,"bits":8,"inputChannel":0,"loopbackChannel":null,"referenceMv":3300,"sampleRateHz":100},"ppg":{"address":87,"bits":18,"sampleRateHz":50,"countsPerDacCode":16,"baselineSamples":64}}
 ```
 
-For calibrated devices `points` contains 17 `[raw,millivolts]` pairs, monotonically increasing raw coordinates from 0 to 4095. The original raw value remains available for diagnostics, separately from BioScope's educational 4-bit or 8-bit encoding.
+The notification header has a little-endian uint16 first sample sequence at bytes 0–1, a record count at byte 2, and the mode in bits 0–1 and six-bit capture epoch in bits 2–7 of byte 3. The sequence wraps at 65,536, and timestamps use sequence position and the mode's reported rate. A mode change advances the epoch and starts a new capture.
 
-## Optional physical DAC output
+| Mode | Records per notification | Layout per record |
+| --- | --- | --- |
+| 1 | 1–4 | `[ADC code, written DAC code, loopback ADC code, DAC flags]` |
+| 2 | 1–2 | Three little-endian bytes per optical channel, red then IR. Bits 0–17 contain the count. |
+| 3 | 1–2 | Same optical payload with two more bytes for written DAC and loopback ADC. Red word bits 18–19 carry the DAC flags. |
 
-Default: **OFF**. On this original ESP32 only, compile with `BIOSCOPE_ENABLE_PHYSICAL_DAC=1` to send `raw >> 4` to its native 8-bit GPIO25 DAC on each real acquisition update. Example:
+Flag bit 0 marks an acknowledged DAC write. Bit 1 marks a successful independent loopback conversion. Fields with clear validity flags are discarded. Normal throughput is 25 notifications/s, with a maximum packet length of 20 bytes. Sequence gaps can come from the acquisition or BLE. On FIFO overflow the firmware discards the buffer and leaves a gap, which can understate losses when the FIFO error counter saturates. Reconnect after an outage of 32,768 nominal slots or more so the uint16 ordering can restart.
+
+## Verification
+
+Build target **`esp32:esp32:esp32c3:CDCOnBoot=cdc`**, Arduino CLI **1.6.0**, Arduino-ESP32 **4.0.0**, SparkFun MAX3010x **1.1.2**.
 
 ```sh
-arduino-cli compile --fqbn esp32:esp32:esp32 --build-property "build.extra_flags=-DBIOSCOPE_ENABLE_PHYSICAL_DAC=1" --build-path firmware/.build/physical-dac firmware/BioScopeESP32
+arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --warnings all firmware/BioScopeESP32C3
+arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --warnings all firmware/BioScopeI2CScanner
 ```
 
-Connect GPIO25 only to an appropriate **high-impedance measurement input**, with common GND. Do not drive a speaker, actuator, low-impedance load, or patient connection directly. Output is the board's actual native DAC voltage, within its supported range, with real offset/gain/load limitations. The browser's endpoint-mapped DAC and RC reconstruction are **calculated software waveforms**, not measurements of GPIO25 and not commands sent back to that pin. GPIO25 output is unavailable on many ESP32 variants; this sketch's original-ESP32 and DAC-capability guards prevent silently substituting an incompatible board. See the [Espressif Arduino DAC API](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/dac.html).
-
-## Verification boundary
-
-Both configurations compiled successfully with **Arduino CLI 1.5.1**, **Arduino-ESP32 3.3.11**, target **`esp32:esp32:esp32`** (ESP32 Dev Module, default 4 MB flash/partition settings):
-
-| Configuration | Program storage | Global variables |
-| --- | --- | --- |
-| Default, physical DAC OFF | 1,105,395 / 1,310,720 bytes (84%) | 41,444 / 327,680 bytes (12%) |
-| `BIOSCOPE_ENABLE_PHYSICAL_DAC=1` | 1,132,871 / 1,310,720 bytes (86%) | 41,524 / 327,680 bytes (12%) |
-
-The exact compile commands are shown above. Build artifacts remain ignored under `firmware/.build/`. **No physical ESP32 was connected, uploaded to, or tested.** BLE radio connectivity, actual sampling jitter, ADC voltage accuracy, and physical GPIO25 voltage still require the intended board and measurement equipment.
+Both sketches compiled. The website tests use explicit software BLE fixtures. Physical I²C, BLE radio behavior, signal quality, and DAC accuracy need to be checked on the assembled bench.

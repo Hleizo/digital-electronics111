@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { BlePacketDecoder, parseCalibrationMetadata, rawToVoltage, BLE_UUIDS } from '../src/services/bluetooth/protocol.ts'
+import { BlePacketDecoder, parseCalibrationMetadata, parseFirmwareMetadata, parseC3DeviceState, rawToVoltage, BLE_UUIDS, BLE_CONTROL_UUID, BLE_STATUS_UUID } from '../src/services/bluetooth/protocol.ts'
 import { readFileSync } from 'node:fs'
 
 function packet(first: number, values: number[], flags = 0) {
@@ -118,4 +118,64 @@ test('long streams keep decoder state bounded and timestamps correct across mult
   const last = decoder.decode(packet(100000 % 65536, [4095]))
   assert.equal(last[0].timeSeconds, 1000)
   assert.equal(Object.values(decoder).some(value => Array.isArray(value)), false)
+})
+
+const c3Metadata = {
+  version: 2, board: 'esp32-c3',
+  pcf: { address: 0x48, bits: 8, inputChannel: 0, loopbackChannel: 2, referenceMv: 3300, sampleRateHz: 100 },
+  ppg: { address: 0x57, bits: 18, sampleRateHz: 50, countsPerDacCode: 16, baselineSamples: 64 },
+}
+
+function bytes(...values: number[]) {
+  return new DataView(Uint8Array.from(values).buffer)
+}
+
+test('C3 firmware advertises the agreed UUIDs, modes, sample timing and batch limits', () => {
+  const firmware = readFileSync(new URL('../firmware/BioScopeESP32C3/BioScopeESP32C3.ino', import.meta.url), 'utf8')
+  for (const uuid of [...Object.values(BLE_UUIDS), BLE_CONTROL_UUID, BLE_STATUS_UUID]) assert.ok(firmware.includes(`"${uuid}"`))
+  assert.match(firmware, /enum Mode : uint8_t \{ Analog = 1, Ppg = 2, PpgDac = 3 \}/)
+  assert.match(firmware, /ANALOG_SAMPLE_RATE_HZ = 100;/)
+  assert.match(firmware, /PPG_SENSOR_RATE_HZ = 100;/)
+  assert.match(firmware, /PPG_FIFO_AVERAGE = 2;/)
+  assert.match(firmware, /ANALOG_BATCH_SIZE = 4;/)
+  assert.match(firmware, /PPG_BATCH_SIZE = 2;/)
+})
+
+test('C3 metadata validates references, channel conflicts, optical resolution, and mode status', () => {
+  assert.deepEqual(parseFirmwareMetadata(metadata(c3Metadata)), c3Metadata)
+  assert.throws(() => parseFirmwareMetadata(metadata({ ...c3Metadata, pcf: { ...c3Metadata.pcf, loopbackChannel: 0 } })), /ESP32-C3 metadata/)
+  assert.throws(() => parseFirmwareMetadata(metadata({ ...c3Metadata, ppg: { ...c3Metadata.ppg, bits: 8 } })), /ESP32-C3 metadata/)
+  assert.deepEqual(parseC3DeviceState(bytes(3, 63, 2, 0)), { mode: 'ppg-dac', epoch: 63, pcf: 'ready', ppg: 'missing' })
+  for (const bad of [bytes(4, 0, 2, 2), bytes(1, 64, 2, 2), bytes(1, 0, 4, 2)]) assert.throws(() => parseC3DeviceState(bad), RangeError)
+})
+
+test('C3 analog preserves 8-bit codes and distinguishes nominal DAC output from ADC loopback', () => {
+  const decoder = new BlePacketDecoder()
+  const data = parseFirmwareMetadata(metadata(c3Metadata))
+  const samples = decoder.decode(bytes(0xff, 0xff, 2, 5, 255, 255, 253, 3, 0, 0, 0, 1), data)
+  assert.deepEqual(samples, [
+    { kind: 'analog', timeSeconds: 0, raw: 255, voltage: 255 * 3.3 / 256, dac: { code: 255, predictedVoltage: 255 * 3.3 / 256, loopbackRaw: 253, loopbackVoltageEstimate: 253 * 3.3 / 256 } },
+    { kind: 'analog', timeSeconds: .01, raw: 0, voltage: 0, dac: { code: 0, predictedVoltage: 0, loopbackRaw: null, loopbackVoltageEstimate: null } },
+  ])
+  assert.equal(decoder.decode(bytes(1, 0, 1, 5, 4, 0, 0, 0), data)[0].dac, null)
+  assert.throws(() => decoder.decode(bytes(2, 0, 1, 5, 4, 0, 0, 2), data), /inconsistent/)
+  const noLoop = parseFirmwareMetadata(metadata({ ...c3Metadata, pcf: { ...c3Metadata.pcf, loopbackChannel: null } }))
+  assert.throws(() => decoder.decode(bytes(2, 0, 1, 5, 4, 4, 4, 3), noLoop), /inconsistent/)
+  assert.equal(decoder.receivedSamples, 3)
+})
+
+test('C3 optical frames retain full optical counts and FIFO timing without exposing analog volts', () => {
+  const data = parseFirmwareMetadata(metadata(c3Metadata))
+  const decoder = new BlePacketDecoder()
+  const frame = decoder.decode(bytes(8, 0, 2, 6, 0xff, 0xff, 3, 0x34, 0x12, 2, 0, 0, 0, 1, 0, 0), data)
+  assert.deepEqual(frame, [
+    { kind: 'ppg', timeSeconds: 0, red: 262143, infrared: 0x21234, dac: null },
+    { kind: 'ppg', timeSeconds: .02, red: 0, infrared: 1, dac: null },
+  ])
+  assert.throws(() => decoder.decode(bytes(10, 0, 1, 6, 0, 0, 4, 0, 0, 0), data), /reserved bits/)
+  assert.equal(decoder.decode(bytes(11, 0, 1, 6, 1, 0, 0, 0, 0, 0), data)[0].timeSeconds, .06)
+  assert.equal(decoder.lostSamples, 1)
+  const [reconstructed] = new BlePacketDecoder().decode(bytes(0, 0, 1, 11, 0x78, 0x56, 0x0e, 1, 0, 3, 128, 120), data)
+  assert.equal('voltage' in reconstructed, false)
+  assert.deepEqual(reconstructed, { kind: 'ppg-dac', timeSeconds: 0, red: 0x25678, infrared: 0x30001, dac: { code: 128, predictedVoltage: 1.65, loopbackRaw: 120, loopbackVoltageEstimate: 120 * 3.3 / 256 } })
 })

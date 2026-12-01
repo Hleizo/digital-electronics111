@@ -2,6 +2,7 @@
 .hardware-heading { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 10px; }
 .hardware-heading h3 { font-size: 12px; color: #dbe6f5; }
 .hardware-actions { display: flex; flex-wrap: wrap; gap: 9px; margin-block: 12px; }
+.hardware-sensors { margin-top: 16px; }
 .hardware-device, .hardware-calibration, .hardware-footnote { font-size: 10px; line-height: 1.8; color: #9eafc7; margin-top: 9px; }
 .hardware-device strong { color: #dce7f5; }
 .hardware-calibration { color: #d5bb8e; }
