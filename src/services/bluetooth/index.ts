@@ -170,7 +170,7 @@ export class Esp32Bluetooth {
       }
     }
   }
-  async connect(): Promise<void> {
+  async connect(scanAll = false): Promise<void> {
     if (this.state.status !== 'disconnected') return
     const bluetooth = this.options.bluetooth ?? nativeAdapter(), secure = this.options.secureContext ?? (typeof window === 'undefined' || window.isSecureContext)
     if (!secure || !bluetooth) { this.update({ stage: 'discovery', error: !secure ? 'Web Bluetooth requires HTTPS or localhost.' : getBluetoothSupport().message }); return }
@@ -181,10 +181,10 @@ export class Esp32Bluetooth {
     let selected: BluetoothDeviceHandle | null = null
     try {
       // requestDevice is the first asynchronous operation, preserving user activation.
-      selected = await bluetooth.requestDevice({
-        filters: [{ services: [BLE_UUIDS.service] }, { namePrefix: 'BioScope-ESP32' }],
-        optionalServices: [BLE_UUIDS.service],
-      })
+      const optionalServices = [BLE_UUIDS.service]
+      selected = await bluetooth.requestDevice(scanAll
+        ? { acceptAllDevices: true, optionalServices }
+        : { filters: [{ services: [BLE_UUIDS.service] }, { namePrefix: 'BioScope-ESP32' }], optionalServices })
       if (attempt !== this.attempt) return
       this.update({ deviceName: selected.name || 'Unnamed ESP32', stage: 'connection' })
       if (!selected.gatt) throw new Error('The selected device has no BLE GATT server.')

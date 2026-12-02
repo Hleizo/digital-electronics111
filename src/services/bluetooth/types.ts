@@ -66,7 +66,11 @@ export interface BluetoothGattServer {
   getPrimaryService(uuid: string): Promise<BluetoothService>
 }
 export interface BluetoothDeviceHandle extends EventTarget { name?: string; gatt?: BluetoothGattServer }
+type BluetoothRequestOptions = { optionalServices: string[] } & (
+  | { filters: ({ services: string[] } | { namePrefix: string })[]; acceptAllDevices?: never }
+  | { acceptAllDevices: true; filters?: never }
+)
 export interface BluetoothAdapter {
-  requestDevice(options: { filters: ({ services: string[] } | { namePrefix: string })[]; optionalServices?: string[] }): Promise<BluetoothDeviceHandle>
+  requestDevice(options: BluetoothRequestOptions): Promise<BluetoothDeviceHandle>
   getAvailability?(): Promise<boolean>
 }

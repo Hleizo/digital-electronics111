@@ -6,8 +6,8 @@
 #endif
 
 // Use the same verified GPIO labels as BioScopeESP32C3.ino.
-constexpr int SDA_PIN = 4;
-constexpr int SCL_PIN = 5;
+constexpr int SDA_PIN = 5;
+constexpr int SCL_PIN = 6;
 constexpr uint32_t I2C_CLOCK_HZ = 100000;
 bool busReady = false;
 

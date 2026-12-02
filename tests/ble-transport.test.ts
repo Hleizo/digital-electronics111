@@ -201,6 +201,16 @@ const c3Metadata = {
 }
 function frame(...bytes: number[]) { return new DataView(Uint8Array.from(bytes).buffer) }
 
+test('diagnostic scan requests all BLE devices and retains BioScope GATT access', async () => {
+  const f = fixture(json(c3Metadata), true)
+  await f.transport.connect(true)
+  assert.deepEqual(f.requested, [{ acceptAllDevices: true, optionalServices: [BLE_UUIDS.service] }])
+  assert.equal(f.transport.snapshot().deviceName, 'BioScope-ESP32-C3')
+  assert.equal(f.transport.snapshot().stage, 'samples')
+  assert.equal(f.characteristic.started, 1)
+  f.transport.disconnect()
+})
+
 test('C3 uses status to switch modes, suppresses old epochs, and updates sensor health independently', async () => {
   const f = fixture(json(c3Metadata), true)
   await f.transport.connect()

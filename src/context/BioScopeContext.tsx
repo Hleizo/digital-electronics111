@@ -40,7 +40,7 @@ function useSession() {
   function pause() { acquisition.pause(); setNotice('Analog acquisition paused') }
   function reset() { acquisition.reset(); setNotice('Acquisition reset · configuration preserved') }
   function resetConfig() { setConfig(DEFAULT_CONFIG); acquisition.reset(); setNotice('Default configuration restored') }
-  function connect() { updateConfig({ ...config, mode: 'esp32' }); acquisition.reset(); void bluetooth.client.connect() }
+  function connect(scanAll = false) { updateConfig({ ...config, mode: 'esp32' }); acquisition.reset(); void bluetooth.client.connect(scanAll) }
   return { config, processingConfig, notice, bluetooth, hardwareMode, acquisition, analog, dac, adcModel, sample, adcResult, spectrum, synthetic, outsideRange, outsideView, updateConfig, start, pause, reset, resetConfig, connect }
 }
 const BioScopeContext = createContext<ReturnType<typeof useSession> | null>(null)

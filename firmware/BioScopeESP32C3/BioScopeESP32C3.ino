@@ -18,8 +18,8 @@
 #endif
 
 // Check the actual board silkscreen before wiring. These are GPIO numbers.
-constexpr int SDA_PIN = 4;
-constexpr int SCL_PIN = 5;
+constexpr int SDA_PIN = 5;
+constexpr int SCL_PIN = 6;
 constexpr uint8_t PCF_ADDRESS = 0x48;
 constexpr uint8_t PCF_INPUT_CHANNEL = 0;
 constexpr uint16_t PCF_REFERENCE_MV = 3300;  // Assumes VREF=3.3 V and AGND=GND.
@@ -499,7 +499,7 @@ void startBluetooth() {
     Serial.printf("BLE advertising failed: %s\n", advertisingStarted.toString());
     return;
   }
-  Serial.printf("Advertising %s\n", DEVICE_NAME);
+  Serial.printf("Advertising %s, service %s\n", DEVICE_NAME, SERVICE_UUID);
 }
 #else
 void startBluetooth() {
@@ -530,7 +530,7 @@ void startBluetooth() {
   advertising->setAdvertisementData(advertisement);
   advertising->setScanResponseData(response);
   BLEDevice::startAdvertising();
-  Serial.printf("Advertising %s\n", DEVICE_NAME);
+  Serial.printf("Advertising %s, service %s\n", DEVICE_NAME, SERVICE_UUID);
 }
 #endif
 
@@ -559,6 +559,9 @@ void setup() {
   // Give native USB CDC a moment to enumerate, while still starting headless.
   delay(800);
   Serial.println("\nBioScope ESP32-C3 / PCF8591 and MAX30102");
+  Serial.printf("Arduino-ESP32 %s, firmware built %s %s\n", ESP_ARDUINO_VERSION_STR, __DATE__, __TIME__);
+  // Start GATT and advertising before probing a potentially faulty I2C bus.
+  startBluetooth();
   if (Wire.begin(SDA_PIN, SCL_PIN, I2C_CLOCK_HZ)) {
     Wire.setTimeOut(10);
     scanBus();
@@ -573,7 +576,6 @@ void setup() {
   Serial.printf("MAX30102 at 0x%02X: %s; red/IR, %u FIFO records/s\n", MAX_ADDRESS, healthLabel(maxSensor), PPG_SAMPLE_RATE_HZ);
   Serial.println("Commands when BLE is disconnected: 1=PCF8591, 2=PPG, 3=PPG to DAC.");
   setMode(Analog);
-  startBluetooth();
   nextAnalogAt = micros() + ANALOG_INTERVAL_US;
 }
 

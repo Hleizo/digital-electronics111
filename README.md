@@ -93,7 +93,7 @@ With the dev server running, `npm run test:browser` runs headless Chrome/Edge ch
 
 Samples and three reconstruction buffers have fixed capacity (20,002 records); source history is time-pruned and capped. One acquisition-first animation scheduler keeps all panels aligned, caches grids and stops on pause; readouts refresh around 10 Hz. Rendering targets ~60 FPS on capable hardware. Dense 20,000-point/filter/comparison views and background tabs can reduce refresh; sampling remains timestamp-based. Extrema and RMS are numerical estimates, not exact analytical or laboratory measurements.
 
-The ESP32-C3 firmware and I²C scanner build with Arduino-ESP32 4.0.0. The classic reference guide records the original ESP32 builds with Arduino-ESP32 3.3.11. Physical I²C, BLE radio operation, sampling jitter, and converter performance require verification on the bench.
+The ESP32-C3 firmware and I²C scanner build with Arduino-ESP32 4.0.0. The hardware guide records the physical ESP32-C3 I²C and BLE bench results. The classic reference guide records the original ESP32 builds with Arduino-ESP32 3.3.11.
 
 ## Source layout
 

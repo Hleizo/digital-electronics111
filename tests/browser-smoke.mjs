@@ -88,7 +88,9 @@ const instrumentation = `
   const adapter={
     async requestDevice(options){
       fixture.requests++;
-      if(options.filters[0].services[0]!==UUID.service)throw Error('Wrong service UUID');
+      fixture.requestOptions=options;
+      if(options.optionalServices?.[0]!==UUID.service)throw Error('Missing permission for the service UUID');
+      if(options.acceptAllDevices?options.filters!==undefined:options.filters?.[0]?.services?.[0]!==UUID.service)throw Error('Wrong scan options');
       const device=new EventTarget();
       device.name=fixture.c3?'BioScope-ESP32-C3 SOFTWARE MOCK':'BioScope-ESP32 SOFTWARE MOCK';
       const data=new Characteristic(UUID.data);

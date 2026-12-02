@@ -6,7 +6,7 @@
 
 ## Identify the board and modules
 
-The expected development board is an ESP32-C3 SuperMini with native USB. Its exact vendor and revision are unconfirmed. Before wiring, match the USB connector, footprint, and **4**, **5**, **3.3/3V3**, and **G/GND** labels to your board's pinout. The sketch and scanner both default to **GPIO4 for SDA** and **GPIO5 for SCL**. These are GPIO numbers, so use the labels on the board and its pinout diagram to locate the pads. If your revision uses different available GPIOs, update `SDA_PIN` and `SCL_PIN` in both sketches. On the C3, GPIO2, GPIO8, and GPIO9 are strapping pins, and native USB uses GPIO18 and GPIO19. [SuperMini reference pinout](https://dl.artronshop.co.th/ESP32-C3%20SuperMini%20datasheet.pdf#page=2), [Espressif ESP32-C3 GPIO reference](https://docs.espressif.com/projects/esp-idf/en/latest/esp32c3/api-reference/peripherals/gpio.html)
+The connected board was verified as an ESP32-C3 with native USB. Its exact breakout vendor and revision are unconfirmed. An I²C probe of the assembled board found both modules with **GPIO5 for SDA** and **GPIO6 for SCL**. The sketch and scanner use these GPIO numbers. Match the **5**, **6**, **3.3/3V3**, and **G/GND** labels to your board's pinout before wiring. Update `SDA_PIN` and `SCL_PIN` in both sketches if you move the wires. On the C3, GPIO2, GPIO8, and GPIO9 are strapping pins, and native USB uses GPIO18 and GPIO19. [SuperMini reference pinout](https://dl.artronshop.co.th/ESP32-C3%20SuperMini%20datasheet.pdf#page=2), [Espressif ESP32-C3 GPIO reference](https://docs.espressif.com/projects/esp-idf/en/latest/esp32c3/api-reference/peripherals/gpio.html)
 
 The optical board marked **HW-605** is consistent with a **MAX30102 red/infrared PPG breakout**. Confirm the seller's part listing and the exposed **VCC/VIN**, **GND**, **SDA**, and **SCL** labels. The scanner should find 7-bit address **0x57**, and the main sketch checks **PART_ID = 0x15** and reads back the configuration. Related MAX3010x parts share that address and ID, so the check confirms family compatibility. Module provenance or component marking is needed for positive identification. The bench setup reads optical intensity and provides no ECG, heart-rate, or oxygen-saturation result. [Analog Devices MAX30102 datasheet](https://www.analog.com/media/en/technical-documentation/data-sheets/max30102.pdf), [SparkFun MAX3010x library](https://github.com/sparkfun/SparkFun_MAX3010x_Sensor_Library)
 
@@ -18,8 +18,8 @@ Unplug USB while making connections. Read the printed labels on the two breakout
 | --- | --- | --- | --- |
 | Ground | **GND** and breadboard ground rail | **GND**. Use common ground for **AGND** if independently exposed. | **GND** |
 | Module power | **3V3** breadboard rail | **VCC**. If **VREF** is exposed and independent, connect it to the 3.3 V rail for this setup. | **VCC/VIN** only for a breakout verified to accept 3.3 V on that pin and support a 3.3 V host bus. |
-| Shared data | **GPIO4** (`SDA_PIN`) | **SDA** | **SDA** on the 3.3 V side |
-| Shared clock | **GPIO5** (`SCL_PIN`) | **SCL** | **SCL** on the 3.3 V side |
+| Shared data | **GPIO5** (`SDA_PIN`) | **SDA** | **SDA** on the 3.3 V side |
+| Shared clock | **GPIO6** (`SCL_PIN`) | **SCL** | **SCL** on the 3.3 V side |
 | Analog input | Jumper to GND, then to 3V3 for an endpoint check, or the wiper of a 10 kΩ pot between GND and 3V3 | **AIN0** by default (`PCF_INPUT_CHANNEL = 0`) | — |
 | Physical DAC output | Optional high-impedance meter or oscilloscope input, with probe ground on the shared rail | **AOUT**. For browser readback, also jumper **AOUT → AIN2** and set `ENABLE_DAC_LOOPBACK = true` before upload. | — |
 | Optional optical pins | Leave unconnected | — | **INT** and any **IRD/RD** or other extra pads. Firmware polls the FIFO. |
@@ -43,7 +43,7 @@ Unplug USB while making connections. Read the printed labels on the two breakout
 4. Connect the C3 using a USB data cable. For the likely 4 MB SuperMini, choose **Tools → Board → esp32 → ESP32C3 Dev Module**, **Tools → USB CDC On Boot → Enabled**, and the default **4 MB** flash and partition settings. Choose the board's new **Tools → Port**. Use **USB CDC On Boot → Disabled** on a model whose USB connector uses a separate USB-to-UART bridge for Serial.
 5. Open [BioScopeI2CScanner.ino](BioScopeI2CScanner/BioScopeI2CScanner.ino), confirm its GPIOs, and click **Upload**. Open **Tools → Serial Monitor**, select **115200 baud** and **No line ending**, and press **RST** if you missed startup output. The scanner repeats every three seconds. With both default-address modules connected, expect **0x48** and **0x57**. For a missing address, verify power and the pin labels, then scan each module by itself.
 6. Open [BioScopeESP32C3.ino](BioScopeESP32C3/BioScopeESP32C3.ino) and check the top-of-file GPIO, address, analog channel, reference, and loopback settings. Click **Verify**, then **Upload**. Keep the sketch in a folder named `BioScopeESP32C3` when opening it directly in Arduino IDE. If native USB upload cannot connect, hold **BOOT**, tap **RST**, release **BOOT**, select the newly enumerated port, and retry. Tap **RST** after flashing if needed.
-7. Reopen **Serial Monitor** at **115200 baud**. Confirm the I²C detections, the MAX30102 part ID and initialization, and `Advertising BioScope-ESP32-C3`. With BLE disconnected, send **1** for the PCF8591, **2** for PPG, or **3** for PPG-to-DAC. Periodic lines print the current ADC or optical readings, the acknowledged DAC code and optional ADC loopback, and the BLE and notification state. For a predictable starting mode after testing, press **RST** to return to PCF8591 acquisition.
+7. Reopen **Serial Monitor** at **115200 baud**. `Advertising BioScope-ESP32-C3` appears before the I²C scan. Confirm the scan detects both addresses and the MAX30102 initializes. With BLE disconnected, send **1** for the PCF8591, **2** for PPG, or **3** for PPG-to-DAC. Periodic lines print the current ADC or optical readings, the acknowledged DAC code and optional ADC loopback, and the BLE and notification state. For a predictable starting mode after testing, press **RST** to return to PCF8591 acquisition.
 
 ### Windows board package paths with spaces
 
@@ -69,7 +69,7 @@ For local development or bench troubleshooting, run `npm ci`, `npm run build`, a
 
 | Where the connection stops | Check |
 | --- | --- |
-| Device discovery | Use HTTPS or localhost and a supported browser with Bluetooth on. Power-cycle the C3, close any other connection, and check that Serial shows advertising. |
+| Device discovery | Use HTTPS or localhost and a supported browser with Bluetooth on. If **Connect ESP32** shows no matching device, try **Scan all BLE devices** and look for **BioScope-ESP32-C3**. Check the advertising name in Serial. A different name can indicate a different sketch is running. |
 | BLE connection | Bring the board near the laptop, disconnect other clients, and try the chooser again. |
 | Service discovery or firmware metadata | Verify the sketch and selected device name. Reconnect after resetting the board to load the correct GATT service. |
 | Notification subscription | Verify the matching sketch is advertising and reconnect. Serial should show `notifications=subscribed` after the browser subscribes. |
@@ -119,4 +119,4 @@ arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --warnings all firm
 arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --warnings all firmware/BioScopeI2CScanner
 ```
 
-Both sketches compiled. The website tests use explicit software BLE fixtures. Physical I²C, BLE radio behavior, signal quality, and DAC accuracy need to be checked on the assembled bench.
+Both sketches compiled with core 4.0.0. The full sketch was uploaded and verified on COM5. The 115200-baud boot log showed advertising before the I²C scan and both sensors ready on GPIO5/GPIO6. Chrome on the assembled bench discovered the service and all four characteristics, subscribed, received real data in all three modes, and rediscovered the board by service UUID after disconnect. The bench verified acknowledged DAC codes. AOUT voltage was outside this test because loopback was disabled. The automated browser suite uses separate software BLE fixtures.
