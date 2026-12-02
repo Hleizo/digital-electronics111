@@ -21,7 +21,7 @@ Unplug USB while making connections. Read the printed labels on the two breakout
 | Shared data | **GPIO5** (`SDA_PIN`) | **SDA** | **SDA** on the 3.3 V side |
 | Shared clock | **GPIO6** (`SCL_PIN`) | **SCL** | **SCL** on the 3.3 V side |
 | Analog input | Jumper to GND, then to 3V3 for an endpoint check, or the wiper of a 10 kΩ pot between GND and 3V3 | **AIN0** by default (`PCF_INPUT_CHANNEL = 0`) | — |
-| Physical DAC output | Optional high-impedance meter or oscilloscope input, with probe ground on the shared rail | **AOUT**. For browser readback, also jumper **AOUT → AIN2** and set `ENABLE_DAC_LOOPBACK = true` before upload. | — |
+| Physical DAC output | Optional high-impedance meter or oscilloscope input, with probe ground on the shared rail | The existing loopback connects **AOUT → 1 kΩ → AIN2**, with **100 nF from AIN2 to GND**. The sketch enables this readback by default. Set `ENABLE_DAC_LOOPBACK = false` on builds without that connection. | — |
 | Optional optical pins | Leave unconnected | — | **INT** and any **IRD/RD** or other extra pads. Firmware polls the FIFO. |
 
 - Power the PCF8591 breakout at **3.3 V** and use a **100 kHz** bus. The PCF8591 chip supports 2.5–6 V, but a module powered at 5 V may pull SDA and SCL to 5 V. Keep the ESP32-C3 side pulled up to 3.3 V. [NXP PCF8591 datasheet](https://www.nxp.com/docs/en/data-sheet/PCF8591.pdf)
@@ -43,7 +43,7 @@ Unplug USB while making connections. Read the printed labels on the two breakout
 4. Connect the C3 using a USB data cable. For the likely 4 MB SuperMini, choose **Tools → Board → esp32 → ESP32C3 Dev Module**, **Tools → USB CDC On Boot → Enabled**, and the default **4 MB** flash and partition settings. Choose the board's new **Tools → Port**. Use **USB CDC On Boot → Disabled** on a model whose USB connector uses a separate USB-to-UART bridge for Serial.
 5. Open [BioScopeI2CScanner.ino](BioScopeI2CScanner/BioScopeI2CScanner.ino), confirm its GPIOs, and click **Upload**. Open **Tools → Serial Monitor**, select **115200 baud** and **No line ending**, and press **RST** if you missed startup output. The scanner repeats every three seconds. With both default-address modules connected, expect **0x48** and **0x57**. For a missing address, verify power and the pin labels, then scan each module by itself.
 6. Open [BioScopeESP32C3.ino](BioScopeESP32C3/BioScopeESP32C3.ino) and check the top-of-file GPIO, address, analog channel, reference, and loopback settings. Click **Verify**, then **Upload**. Keep the sketch in a folder named `BioScopeESP32C3` when opening it directly in Arduino IDE. If native USB upload cannot connect, hold **BOOT**, tap **RST**, release **BOOT**, select the newly enumerated port, and retry. Tap **RST** after flashing if needed.
-7. Reopen **Serial Monitor** at **115200 baud**. `Advertising BioScope-ESP32-C3` appears before the I²C scan. Confirm the scan detects both addresses and the MAX30102 initializes. With BLE disconnected, send **1** for the PCF8591, **2** for PPG, or **3** for PPG-to-DAC. Periodic lines print the current ADC or optical readings, the acknowledged DAC code and optional ADC loopback, and the BLE and notification state. For a predictable starting mode after testing, press **RST** to return to PCF8591 acquisition.
+7. Reopen **Serial Monitor** at **115200 baud**. `Advertising BioScope-ESP32-C3` appears before the I²C scan. Confirm the scan detects both addresses and that the `RED` and `IR` readings appear with an increasing sample count. The board starts in PPG mode. With BLE disconnected, send **1** for the PCF8591, **2** for PPG, or **3** for PPG-to-DAC. In mode 3 the log also prints the DAC code and the ADC readback on AIN2.
 
 ### Windows board package paths with spaces
 
@@ -81,10 +81,10 @@ For local development or bench troubleshooting, run `npm ci`, `npm run build`, a
 | Mode ID | Source and nominal rate | Physical DAC behavior |
 | --- | --- | --- |
 | 1 | PCF8591 single-ended ADC, **100 Sa/s**, 0–255 | Firmware discards the stale first ADC byte, sends the real next conversion, and copies that 8-bit code to AOUT. |
-| 2 | MAX30102 red and IR, **50 FIFO records/s**, 18-bit counts | Red/IR at 100 sensor samples/s with on-chip two-sample averaging, 411 µs pulse width. PCF8591 AOUT disabled. |
-| 3 | Same MAX30102 acquisition as mode 2 | Firmware estimates a slowly varying IR baseline and writes `clamp(128 + round((IR - baseline) / 16), 0, 255)` to AOUT. |
+| 2 | MAX30102 red and IR, **25 FIFO records/s**, 18-bit counts | Red/IR at 100 sensor samples/s with four-sample averaging, 411 µs pulse width, 16384 nA ADC range and LED amplitude `0x3F`. PCF8591 AOUT disabled. |
+| 3 | Same MAX30102 acquisition as mode 2 | Firmware estimates a slowly varying IR baseline and writes `clamp(trunc(128 + (IR - baseline) / 8), 0, 255)` to AOUT. |
 
-In mode 3 the baseline starts at the first IR sample and updates by `baseline += (IR - baseline) / 64` before scaling each record. The DAC is centered at 128. Changes of roughly ±2,048 counts can clip, and the same unmodified red/IR counts still go to the browser. The formula maps optical count changes to an 8-bit word. The DAC's nominal voltage mapping is `code × VREF / 256`. A loopback estimate applies that scaling to the independent ADC code captured on the wired input. The educational pages display their own software-model output. [NXP transfer and settling specifications](https://www.nxp.com/docs/en/data-sheet/PCF8591.pdf), [MAX30102 FIFO and timing specifications](https://www.analog.com/media/en/technical-documentation/data-sheets/max30102.pdf)
+BLE advertises during sensor startup. The firmware retries any sensor that fails initialization once a second. The MAX30102 stays active after initialization with FIFO rollover enabled. The firmware drains complete red/IR records continuously so fresh records are available when switching between modes. In mode 3 the baseline starts at the first IR sample and updates by `baseline += (IR - baseline) / 20`. The browser still receives the unmodified red/IR counts. When loopback is enabled, the firmware waits 2 ms after writing the DAC before reading AIN2 and discards the stale first conversion. The browser estimates voltage from the measured loopback code using `code × VREF / 256`. [NXP transfer and settling specifications](https://www.nxp.com/docs/en/data-sheet/PCF8591.pdf), [MAX30102 FIFO and timing specifications](https://www.analog.com/media/en/technical-documentation/data-sheets/max30102.pdf)
 
 | GATT item | UUID | Operation |
 | --- | --- | --- |
@@ -97,7 +97,7 @@ In mode 3 the baseline starts at the first IR sample and updates by `baseline +=
 Firmware metadata examples use the actual addresses, rates, reference, and loopback selection compiled into the flash image.
 
 ```json
-{"version":2,"board":"esp32-c3","pcf":{"address":72,"bits":8,"inputChannel":0,"loopbackChannel":null,"referenceMv":3300,"sampleRateHz":100},"ppg":{"address":87,"bits":18,"sampleRateHz":50,"countsPerDacCode":16,"baselineSamples":64}}
+{"version":2,"board":"esp32-c3","pcf":{"address":72,"bits":8,"inputChannel":0,"loopbackChannel":2,"referenceMv":3300,"sampleRateHz":100},"ppg":{"address":87,"bits":18,"sampleRateHz":25,"countsPerDacCode":8,"baselineSamples":20}}
 ```
 
 The notification header has a little-endian uint16 first sample sequence at bytes 0–1, a record count at byte 2, and the mode in bits 0–1 and six-bit capture epoch in bits 2–7 of byte 3. The sequence wraps at 65,536, and timestamps use sequence position and the mode's reported rate. A mode change advances the epoch and starts a new capture.
@@ -108,7 +108,7 @@ The notification header has a little-endian uint16 first sample sequence at byte
 | 2 | 1–2 | Three little-endian bytes per optical channel, red then IR. Bits 0–17 contain the count. |
 | 3 | 1–2 | Same optical payload with two more bytes for written DAC and loopback ADC. Red word bits 18–19 carry the DAC flags. |
 
-Flag bit 0 marks an acknowledged DAC write. Bit 1 marks a successful independent loopback conversion. Fields with clear validity flags are discarded. Normal throughput is 25 notifications/s, with a maximum packet length of 20 bytes. Sequence gaps can come from the acquisition or BLE. On FIFO overflow the firmware discards the buffer and leaves a gap, which can understate losses when the FIFO error counter saturates. Reconnect after an outage of 32,768 nominal slots or more so the uint16 ordering can restart.
+Flag bit 0 marks an acknowledged DAC write. Bit 1 marks a successful independent loopback conversion. Fields with clear validity flags are discarded. At full batches, nominal notification rates are 25 Hz in mode 1 and 12.5 Hz in modes 2 and 3. Packets are at most 20 bytes. Sequence gaps can come from the acquisition or BLE. On FIFO overflow the firmware discards the buffer and leaves a gap, which can understate losses when the FIFO error counter saturates. Reconnect after an outage of 32,768 nominal slots or more so the uint16 ordering can restart.
 
 ## Verification
 
@@ -119,4 +119,4 @@ arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --warnings all firm
 arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --warnings all firmware/BioScopeI2CScanner
 ```
 
-Both sketches compiled with core 4.0.0. The full sketch was uploaded and verified on COM5. The 115200-baud boot log showed advertising before the I²C scan and both sensors ready on GPIO5/GPIO6. Chrome on the assembled bench discovered the service and all four characteristics, subscribed, received real data in all three modes, and rediscovered the board by service UUID after disconnect. The bench verified acknowledged DAC codes. AOUT voltage was outside this test because loopback was disabled. The automated browser suite uses separate software BLE fixtures.
+Both sketches compiled with core 4.0.0. The full sketch was uploaded and verified on COM5. With BLE disconnected, the 115200-baud log confirmed both sensors ready on GPIO5/GPIO6 and 125 red/IR records over five seconds. Chrome then subscribed on the deployed Hardware page, received real samples in all three modes, and rediscovered the board by service UUID after disconnect. In PPG-to-DAC mode the browser displayed a DAC write of 128 and a matching AIN2 readback of 128. The automated browser suite uses separate software BLE fixtures.

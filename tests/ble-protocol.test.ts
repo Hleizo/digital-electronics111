@@ -123,7 +123,7 @@ test('long streams keep decoder state bounded and timestamps correct across mult
 const c3Metadata = {
   version: 2, board: 'esp32-c3',
   pcf: { address: 0x48, bits: 8, inputChannel: 0, loopbackChannel: 2, referenceMv: 3300, sampleRateHz: 100 },
-  ppg: { address: 0x57, bits: 18, sampleRateHz: 50, countsPerDacCode: 16, baselineSamples: 64 },
+  ppg: { address: 0x57, bits: 18, sampleRateHz: 25, countsPerDacCode: 8, baselineSamples: 20 },
 }
 
 function bytes(...values: number[]) {
@@ -136,7 +136,8 @@ test('C3 firmware advertises the agreed UUIDs, modes, sample timing and batch li
   assert.match(firmware, /enum Mode : uint8_t \{ Analog = 1, Ppg = 2, PpgDac = 3 \}/)
   assert.match(firmware, /ANALOG_SAMPLE_RATE_HZ = 100;/)
   assert.match(firmware, /PPG_SENSOR_RATE_HZ = 100;/)
-  assert.match(firmware, /PPG_FIFO_AVERAGE = 2;/)
+  assert.match(firmware, /PPG_FIFO_AVERAGE = 4;/)
+  assert.match(firmware, /PPG_SAMPLE_RATE_HZ = PPG_SENSOR_RATE_HZ \/ PPG_FIFO_AVERAGE;/)
   assert.match(firmware, /ANALOG_BATCH_SIZE = 4;/)
   assert.match(firmware, /PPG_BATCH_SIZE = 2;/)
 })
@@ -170,10 +171,10 @@ test('C3 optical frames retain full optical counts and FIFO timing without expos
   const frame = decoder.decode(bytes(8, 0, 2, 6, 0xff, 0xff, 3, 0x34, 0x12, 2, 0, 0, 0, 1, 0, 0), data)
   assert.deepEqual(frame, [
     { kind: 'ppg', timeSeconds: 0, red: 262143, infrared: 0x21234, dac: null },
-    { kind: 'ppg', timeSeconds: .02, red: 0, infrared: 1, dac: null },
+    { kind: 'ppg', timeSeconds: .04, red: 0, infrared: 1, dac: null },
   ])
   assert.throws(() => decoder.decode(bytes(10, 0, 1, 6, 0, 0, 4, 0, 0, 0), data), /reserved bits/)
-  assert.equal(decoder.decode(bytes(11, 0, 1, 6, 1, 0, 0, 0, 0, 0), data)[0].timeSeconds, .06)
+  assert.equal(decoder.decode(bytes(11, 0, 1, 6, 1, 0, 0, 0, 0, 0), data)[0].timeSeconds, .12)
   assert.equal(decoder.lostSamples, 1)
   const [reconstructed] = new BlePacketDecoder().decode(bytes(0, 0, 1, 11, 0x78, 0x56, 0x0e, 1, 0, 3, 128, 120), data)
   assert.equal('voltage' in reconstructed, false)

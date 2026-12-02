@@ -23,7 +23,7 @@ constexpr int SCL_PIN = 6;
 constexpr uint8_t PCF_ADDRESS = 0x48;
 constexpr uint8_t PCF_INPUT_CHANNEL = 0;
 constexpr uint16_t PCF_REFERENCE_MV = 3300;  // Assumes VREF=3.3 V and AGND=GND.
-constexpr bool ENABLE_DAC_LOOPBACK = false; // Set true only after wiring AOUT -> AIN2.
+constexpr bool ENABLE_DAC_LOOPBACK = true; // Existing AOUT -> 1 kΩ -> AIN2, with 100 nF to GND.
 constexpr uint8_t LOOPBACK_CHANNEL = 2;
 constexpr bool SERIAL_DIAGNOSTICS = true;
 
@@ -36,20 +36,25 @@ constexpr char CONTROL_UUID[] = "9d2f0004-7d9a-4b6f-8c20-1a5d3e700001";
 constexpr char STATUS_UUID[] = "9d2f0005-7d9a-4b6f-8c20-1a5d3e700001";
 constexpr uint32_t I2C_CLOCK_HZ = 100000; // PCF8591 uses standard-mode I2C.
 constexpr uint8_t MAX_ADDRESS = 0x57;
-constexpr uint8_t MAX_FIFO_POINTERS = 0x04;
-constexpr uint8_t MAX_FIFO_DATA = 0x07;
-constexpr uint8_t MAX_MODE_CONFIG = 0x09;
+constexpr uint8_t MAX_FIFO_OVERFLOW = 0x05;
+constexpr uint8_t MAX_FIFO_CONFIG = 0x08;
+constexpr uint8_t MAX_LED_RED = 0x0c;
 constexpr uint8_t MAX_PART_ID = 0xff;
 constexpr uint8_t PCF_DAC_ENABLE = 0x40;
 constexpr uint16_t ANALOG_SAMPLE_RATE_HZ = 100;
 constexpr uint16_t PPG_SENSOR_RATE_HZ = 100;
-constexpr uint8_t PPG_FIFO_AVERAGE = 2;
+constexpr uint8_t PPG_FIFO_AVERAGE = 4;
 constexpr uint16_t PPG_SAMPLE_RATE_HZ = PPG_SENSOR_RATE_HZ / PPG_FIFO_AVERAGE;
+constexpr uint8_t PPG_FIFO_DEPTH = 32;
 constexpr uint32_t ANALOG_INTERVAL_US = 1000000UL / ANALOG_SAMPLE_RATE_HZ;
 constexpr uint32_t PPG_POLL_INTERVAL_US = 5000;
-constexpr uint8_t PPG_LED_CURRENT = 0x24;
-constexpr uint16_t PPG_BASELINE_SAMPLES = 64;
-constexpr uint16_t PPG_COUNTS_PER_DAC_CODE = 16;
+constexpr uint32_t SENSOR_RETRY_MS = 1000;
+constexpr uint8_t PPG_LED_CURRENT = 0x3f;
+constexpr uint16_t PPG_PULSE_WIDTH_US = 411;
+constexpr uint16_t PPG_ADC_RANGE_NA = 16384;
+constexpr uint16_t PPG_BASELINE_SAMPLES = 20;
+constexpr uint16_t PPG_COUNTS_PER_DAC_CODE = 8;
+constexpr uint32_t DAC_SETTLE_MS = 2;
 constexpr uint8_t DAC_VALID = 1;
 constexpr uint8_t LOOPBACK_VALID = 2;
 constexpr uint8_t ANALOG_BATCH_SIZE = 4;
@@ -63,7 +68,35 @@ static_assert(PCF_REFERENCE_MV > 0 && PCF_REFERENCE_MV <= 6000, "Check PCF8591 r
 
 enum Mode : uint8_t { Analog = 1, Ppg = 2, PpgDac = 3 };
 enum SensorHealth : uint8_t { Missing = 0, InitFailed = 1, Ready = 2, TransferFailed = 3 };
+constexpr Mode STARTUP_MODE = Ppg;
 
+// SparkFun's FIFO API does not surface failed or short Wire transfers.
+// Track them at the bus so a partial FIFO read can never become a measurement.
+class SensorWire : public TwoWire {
+public:
+  SensorWire() : TwoWire(0) {}
+  using TwoWire::endTransmission;
+  using TwoWire::requestFrom;
+  void startCheckedTransfer() { transferOk = true; }
+  bool succeeded() const { return transferOk; }
+
+  uint8_t endTransmission(bool stop) override {
+    const uint8_t result = TwoWire::endTransmission(stop);
+    if (result != 0) transferOk = false;
+    return result;
+  }
+
+  size_t requestFrom(uint8_t address, size_t length, bool stop) override {
+    const size_t received = TwoWire::requestFrom(address, length, stop);
+    if (received != length) transferOk = false;
+    return received;
+  }
+
+private:
+  bool transferOk = true;
+};
+
+SensorWire sensorBus;
 MAX30105 optical;
 #if ESP_ARDUINO_VERSION_MAJOR >= 4
 BLECharacteristic dataCharacteristic;
@@ -77,10 +110,12 @@ std::atomic<bool> connected{false};
 std::atomic<bool> subscribed{false};
 std::atomic<uint8_t> requestedMode{0};
 uint32_t lastPublishedStatus = UINT32_MAX;
-Mode mode = Analog;
+Mode mode = STARTUP_MODE;
 uint8_t epoch = 0;
 SensorHealth pcf = Missing;
 SensorHealth maxSensor = Missing;
+bool i2cReady = false;
+uint32_t lastSensorRetryAt = 0;
 uint32_t nextAnalogAt = 0;
 uint32_t lastPpgPoll = 0;
 uint32_t lastDiagnosticAt = 0;
@@ -96,7 +131,6 @@ uint32_t lastRed = 0;
 uint32_t lastIr = 0;
 float irBaseline = 0;
 bool haveBaseline = false;
-bool ppgFifoNeedsReset = false;
 
 struct DacResult {
   uint8_t code = 0;
@@ -166,8 +200,8 @@ class ControlCallbacks : public BLECharacteristicCallbacks {
 #endif
 
 bool responds(uint8_t address) {
-  Wire.beginTransmission(address);
-  return Wire.endTransmission() == 0;
+  sensorBus.beginTransmission(address);
+  return sensorBus.endTransmission() == 0;
 }
 
 void scanBus() {
@@ -183,40 +217,31 @@ void scanBus() {
 }
 
 bool selectPcfChannel(uint8_t channel, bool dacEnabled) {
-  Wire.beginTransmission(PCF_ADDRESS);
-  Wire.write(channel | (dacEnabled ? PCF_DAC_ENABLE : 0));
-  return Wire.endTransmission() == 0;
+  sensorBus.beginTransmission(PCF_ADDRESS);
+  sensorBus.write(channel | (dacEnabled ? PCF_DAC_ENABLE : 0));
+  return sensorBus.endTransmission() == 0;
 }
 
 bool readPcf(uint8_t channel, bool dacEnabled, uint8_t &code) {
-  if (!selectPcfChannel(channel, dacEnabled) || Wire.requestFrom(PCF_ADDRESS, size_t(2)) != 2) return false;
-  Wire.read(); // PCF8591 returns the preceding conversion first.
-  code = static_cast<uint8_t>(Wire.read());
+  if (!selectPcfChannel(channel, dacEnabled) || sensorBus.requestFrom(PCF_ADDRESS, size_t(2)) != 2) return false;
+  sensorBus.read(); // PCF8591 returns the preceding conversion first.
+  code = static_cast<uint8_t>(sensorBus.read());
   return true;
 }
 
 bool writePcfDac(uint8_t code) {
-  Wire.beginTransmission(PCF_ADDRESS);
-  Wire.write(PCF_DAC_ENABLE | PCF_INPUT_CHANNEL);
-  Wire.write(code);
-  return Wire.endTransmission() == 0;
+  sensorBus.beginTransmission(PCF_ADDRESS);
+  sensorBus.write(PCF_DAC_ENABLE | PCF_INPUT_CHANNEL);
+  sensorBus.write(code);
+  return sensorBus.endTransmission() == 0;
 }
 
 bool readOpticalRegisters(uint8_t reg, uint8_t *bytes, size_t count) {
-  Wire.beginTransmission(MAX_ADDRESS);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(MAX_ADDRESS, count) != count) return false;
-  for (size_t index = 0; index < count; ++index) bytes[index] = static_cast<uint8_t>(Wire.read());
+  sensorBus.beginTransmission(MAX_ADDRESS);
+  sensorBus.write(reg);
+  if (sensorBus.endTransmission(false) != 0 || sensorBus.requestFrom(MAX_ADDRESS, count) != count) return false;
+  for (size_t index = 0; index < count; ++index) bytes[index] = static_cast<uint8_t>(sensorBus.read());
   return true;
-}
-
-bool clearOpticalFifo() {
-  Wire.beginTransmission(MAX_ADDRESS);
-  Wire.write(MAX_FIFO_POINTERS);
-  Wire.write(uint8_t(0)); // Write pointer, overflow counter, and read pointer.
-  Wire.write(uint8_t(0));
-  Wire.write(uint8_t(0));
-  return Wire.endTransmission() == 0;
 }
 
 SensorHealth initializePcf() {
@@ -230,15 +255,17 @@ SensorHealth initializeOptical() {
   uint8_t partId = 0;
   if (!readOpticalRegisters(MAX_PART_ID, &partId, 1)) return InitFailed;
   Serial.printf("MAX3010x PART_ID=0x%02X (MAX30102 expects 0x15; shared with some family members)\n", partId);
-  if (partId != 0x15 || !optical.begin(Wire, I2C_CLOCK_HZ, MAX_ADDRESS)) return InitFailed;
-  optical.setup(PPG_LED_CURRENT, PPG_FIFO_AVERAGE, 2, PPG_SENSOR_RATE_HZ, 411, 4096);
-  optical.disableFIFORollover();
-  uint8_t configuration[3];
-  // Check FIFO average=2, red+IR mode, 4096 nA range, 100 Hz and 411 us pulse width.
-  if (!readOpticalRegisters(0x08, configuration, sizeof(configuration)) ||
-      (configuration[0] & 0xf0) != 0x20 || (configuration[1] & 0xc7) != 0x03 ||
-      (configuration[2] & 0x7f) != 0x27) return InitFailed;
-  optical.shutDown();
+  if (partId != 0x15 || !optical.begin(sensorBus, I2C_CLOCK_HZ, MAX_ADDRESS)) return InitFailed;
+  optical.setup(PPG_LED_CURRENT, PPG_FIFO_AVERAGE, 2, PPG_SENSOR_RATE_HZ, PPG_PULSE_WIDTH_US, PPG_ADC_RANGE_NA);
+  uint8_t configuration[3], amplitudes[2];
+  if (!readOpticalRegisters(MAX_FIFO_CONFIG, configuration, sizeof(configuration)) ||
+      !readOpticalRegisters(MAX_LED_RED, amplitudes, sizeof(amplitudes))) return InitFailed;
+  Serial.printf("MAX3010x registers FIFO=0x%02X MODE=0x%02X SPO2=0x%02X LED_RED=0x%02X LED_IR=0x%02X\n",
+    configuration[0], configuration[1], configuration[2], amplitudes[0], amplitudes[1]);
+  // Average four with rollover enabled, active red+IR, 16384 nA, 100 Hz, 411 µs.
+  if ((configuration[0] & 0xf0) != 0x50 || (configuration[1] & 0xc7) != 0x03 ||
+      (configuration[2] & 0x7f) != 0x67 || amplitudes[0] != PPG_LED_CURRENT ||
+      amplitudes[1] != PPG_LED_CURRENT) return InitFailed;
   return Ready;
 }
 
@@ -256,6 +283,25 @@ bool initialized(SensorHealth health) {
   return health == Ready || health == TransferFailed;
 }
 
+void retrySensorInitialization() {
+  if (!i2cReady || (initialized(pcf) && initialized(maxSensor))) return;
+  const uint32_t now = millis();
+  if (now - lastSensorRetryAt < SENSOR_RETRY_MS) return;
+  lastSensorRetryAt = now;
+
+  if (!initialized(maxSensor)) {
+    maxSensor = initializeOptical();
+    if (maxSensor == Ready) Serial.println("MAX30102 ready after I2C retry.");
+  }
+  if (!initialized(pcf)) {
+    pcf = initializePcf();
+    if (pcf == Ready) {
+      nextAnalogAt = micros() + ANALOG_INTERVAL_US;
+      Serial.println("PCF8591 ready after I2C retry.");
+    }
+  }
+}
+
 void setMode(Mode next) {
   mode = next;
   epoch = (epoch + 1) & 0x3f;
@@ -263,17 +309,6 @@ void setMode(Mode next) {
   batchCount = 0;
   haveSample = false;
   haveBaseline = false;
-  ppgFifoNeedsReset = false;
-  if (initialized(maxSensor)) {
-    optical.shutDown();
-    const bool cleared = clearOpticalFifo();
-    if (mode != Analog) optical.wakeUp();
-    uint8_t config = 0;
-    const uint8_t expectedMode = mode == Analog ? 0x83 : 0x03;
-    maxSensor = cleared && readOpticalRegisters(MAX_MODE_CONFIG, &config, 1) &&
-      (config & 0xc7) == expectedMode ? Ready : TransferFailed;
-    ppgFifoNeedsReset = !cleared;
-  }
   if (initialized(pcf) && mode == Ppg && !selectPcfChannel(PCF_INPUT_CHANNEL, false)) pcf = TransferFailed;
   nextAnalogAt = micros() + ANALOG_INTERVAL_US;
   publishStatus();
@@ -331,7 +366,7 @@ DacResult driveDac(uint8_t code) {
   result.code = code;
   result.flags = DAC_VALID;
   if (ENABLE_DAC_LOOPBACK) {
-    delayMicroseconds(100); // Settle before converting the physical AOUT on AIN2.
+    delay(DAC_SETTLE_MS); // Allow the wired RC loopback to settle before AIN2 conversion.
     if (readPcf(LOOPBACK_CHANNEL, true, result.readback)) result.flags |= LOOPBACK_VALID;
     else pcf = TransferFailed;
   }
@@ -361,17 +396,13 @@ uint8_t opticalDacCode(uint32_t ir) {
     haveBaseline = true;
   }
   irBaseline += (ir - irBaseline) / PPG_BASELINE_SAMPLES;
-  const long code = 128 + lroundf((ir - irBaseline) / PPG_COUNTS_PER_DAC_CODE);
+  const long code = static_cast<long>(128.0f + (ir - irBaseline) / PPG_COUNTS_PER_DAC_CODE);
   return static_cast<uint8_t>(constrain(code, 0L, 255L));
 }
 
-uint32_t fifoOpticalCount(const uint8_t *bytes) {
-  return uint32_t(bytes[0] & 3) << 16 | uint32_t(bytes[1]) << 8 | bytes[2];
-}
-
-void appendPpgSample(const uint8_t *bytes) {
-  lastRed = fifoOpticalCount(bytes);
-  lastIr = fifoOpticalCount(bytes + 3);
+void appendPpgSample(uint32_t red, uint32_t infrared) {
+  lastRed = red;
+  lastIr = infrared;
   lastDac = mode == PpgDac ? driveDac(opticalDacCode(lastIr)) : DacResult{};
   // Red and IR are 18-bit counts in little-endian 24-bit words.
   // In PPG-to-DAC mode red's spare bits 18 and 19 carry DAC validity flags.
@@ -386,42 +417,43 @@ void appendPpgSample(const uint8_t *bytes) {
 void sampleOptical() {
   if (!initialized(maxSensor)) return;
   const uint32_t now = micros();
-  if (now - lastPpgPoll < PPG_POLL_INTERVAL_US) return;
+  const uint32_t elapsed = now - lastPpgPoll;
+  if (elapsed < PPG_POLL_INTERVAL_US) return;
   lastPpgPoll = now;
 
-  uint8_t pointers[3];
-  if (!readOpticalRegisters(MAX_FIFO_POINTERS, pointers, sizeof(pointers))) {
-    maxSensor = TransferFailed;
-    return;
-  }
-  const uint8_t pending = (pointers[0] - pointers[2]) & 0x1f;
-  const uint8_t overflow = pointers[1] & 0x1f;
-  if (overflow || ppgFifoNeedsReset) {
-    // With rollover disabled, a nonzero overflow implies a full 32-entry
-    // FIFO. The hardware counter saturates at 31, so the gap is a lower bound.
-    if (!clearOpticalFifo()) {
+  sensorBus.startCheckedTransfer();
+  if (elapsed >= PPG_FIFO_DEPTH * 1000000UL / PPG_SAMPLE_RATE_HZ) {
+    // A long pause can hide a hardware FIFO wrap from the pointer difference.
+    const uint8_t overflow = optical.readRegister8(MAX_ADDRESS, MAX_FIFO_OVERFLOW) & 0x1f;
+    if (!sensorBus.succeeded()) {
       maxSensor = TransferFailed;
       return;
     }
-    skipSlots(overflow ? 32 + overflow : pending);
-    ppgFifoNeedsReset = false;
+    if (overflow) {
+      optical.clearFIFO();
+      maxSensor = sensorBus.succeeded() ? Ready : TransferFailed;
+      if (maxSensor == Ready && mode != Analog) skipSlots(PPG_FIFO_DEPTH + overflow);
+      haveBaseline = false;
+      return;
+    }
+  }
+
+  const uint16_t count = optical.check();
+  const bool validTransfer = sensorBus.succeeded() && count < PPG_FIFO_DEPTH;
+  maxSensor = validTransfer ? Ready : TransferFailed;
+  if (!validTransfer || count != optical.available()) {
+    // The library buffer can retain at most three unread records. Discard an
+    // overrun or a short transfer as a batch, since sample alignment is uncertain.
+    while (optical.available()) optical.nextSample();
+    if (count && mode != Analog) skipSlots(validTransfer ? count : 1);
     haveBaseline = false;
-    maxSensor = Ready;
     return;
   }
-  if (!pending) return;
-  const uint8_t count = min(pending, uint8_t(8));
-  uint8_t fifo[8 * 6];
-  // SparkFun configures the part. Read complete FIFO records with Wire's
-  // checked byte count so a short bus read can never look like optical data.
-  if (!readOpticalRegisters(MAX_FIFO_DATA, fifo, count * 6)) {
-    skipSlots(1); // A short FIFO transaction makes the next position uncertain.
-    ppgFifoNeedsReset = true;
-    maxSensor = TransferFailed;
-    return;
+  while (optical.available()) {
+    // SparkFun 1.1.2 stores a new record after the current tail.
+    optical.nextSample();
+    if (mode != Analog) appendPpgSample(optical.getFIFORed(), optical.getFIFOIR());
   }
-  maxSensor = Ready;
-  for (uint8_t index = 0; index < count; ++index) appendPpgSample(fifo + index * 6);
 }
 
 String firmwareMetadata() {
@@ -562,9 +594,11 @@ void setup() {
   Serial.printf("Arduino-ESP32 %s, firmware built %s %s\n", ESP_ARDUINO_VERSION_STR, __DATE__, __TIME__);
   // Start GATT and advertising before probing a potentially faulty I2C bus.
   startBluetooth();
-  if (Wire.begin(SDA_PIN, SCL_PIN, I2C_CLOCK_HZ)) {
-    Wire.setTimeOut(10);
+  i2cReady = sensorBus.begin(SDA_PIN, SCL_PIN, I2C_CLOCK_HZ);
+  if (i2cReady) {
+    sensorBus.setTimeOut(10);
     scanBus();
+    sensorBus.setTimeOut(50);
     pcf = initializePcf();
     maxSensor = initializeOptical();
   } else {
@@ -575,8 +609,8 @@ void setup() {
     PCF_ADDRESS, healthLabel(pcf), PCF_INPUT_CHANNEL, PCF_REFERENCE_MV, ENABLE_DAC_LOOPBACK ? "enabled" : "disabled");
   Serial.printf("MAX30102 at 0x%02X: %s; red/IR, %u FIFO records/s\n", MAX_ADDRESS, healthLabel(maxSensor), PPG_SAMPLE_RATE_HZ);
   Serial.println("Commands when BLE is disconnected: 1=PCF8591, 2=PPG, 3=PPG to DAC.");
-  setMode(Analog);
-  nextAnalogAt = micros() + ANALOG_INTERVAL_US;
+  lastSensorRetryAt = millis();
+  setMode(STARTUP_MODE);
 }
 
 void loop() {
@@ -591,8 +625,9 @@ void loop() {
     if (!connected.load() && command >= '1' && command <= '3') setMode(static_cast<Mode>(command - '0'));
   }
   if (!subscribed.load()) batchCount = 0;
+  retrySensorInitialization();
   if (mode == Analog) sampleAnalog();
-  else sampleOptical();
+  sampleOptical();
   publishStatus();
   const uint32_t now = millis();
   if (SERIAL_DIAGNOSTICS && now - lastDiagnosticAt >= 1000) {
