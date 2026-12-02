@@ -4,7 +4,7 @@ export type C3Mode = 'analog' | 'ppg' | 'ppg-dac'
 export type ConnectionStage = 'idle' | 'discovery' | 'connection' | 'service' | 'metadata' | 'subscription' | 'sensor' | 'samples'
 export type SensorHealth = 'missing' | 'initialization failed' | 'ready' | 'I²C transfer failed'
 
-export interface C3DeviceState { mode: C3Mode; epoch: number; pcf: SensorHealth; ppg: SensorHealth }
+export interface C3DeviceState { mode: C3Mode; epoch: number; pcf: SensorHealth; ppg: SensorHealth; inputChannel?: number }
 export interface PhysicalDacSample {
   code: number
   predictedVoltage: number
@@ -36,6 +36,7 @@ export interface HardwareStatus {
   metadata: FirmwareMetadata | null
   deviceState: C3DeviceState | null
   pendingMode: C3Mode | null
+  pendingInput: number | null
   captureId: number
   lastPacketAt: number | null
   lastSampleAt: number | null

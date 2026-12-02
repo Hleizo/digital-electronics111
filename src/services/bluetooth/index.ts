@@ -1,8 +1,8 @@
 import { MAX_TIME_WINDOW_SECONDS } from '../../config/defaults.ts'
 import type { BluetoothAdapter, BluetoothCharacteristic, BluetoothDeviceHandle, C3DeviceState, C3Mode, ConnectionStage, HardwareSample, HardwareStatus } from './types'
-import { BLE_CONTROL_UUID, BLE_STATUS_UUID, BLE_UUIDS, BlePacketDecoder, C3_MODE_IDS, HARDWARE_SAMPLE_RATE, parseC3DeviceState, parseFirmwareMetadata, sampleRateForMode, UnsupportedHardwareConfigurationError } from './protocol.ts'
+import { BLE_CONTROL_UUID, BLE_INPUT_STATUS_UUID, BLE_STATUS_UUID, BLE_UUIDS, BlePacketDecoder, C3_INPUT_COMMAND_BASE, C3_MODE_IDS, HARDWARE_SAMPLE_RATE, parseC3DeviceState, parseFirmwareMetadata, sampleRateForMode, UnsupportedHardwareConfigurationError } from './protocol.ts'
 export type { AnalogHardwareSample, BluetoothAdapter, BluetoothCharacteristic, BluetoothDeviceHandle, BluetoothGattServer, BluetoothService, BluetoothStatus, C3Mode, ConnectionStage, HardwareSample, HardwareStatus } from './types'
-export { BLE_CONTROL_UUID, BLE_STATUS_UUID, BLE_UUIDS, HARDWARE_SAMPLE_RATE, HARDWARE_SAMPLE_INTERVAL_SECONDS, RAW_ADC_MAXIMUM, APPROXIMATE_INPUT_MAXIMUM_VOLTS, BlePacketDecoder, parseCalibrationMetadata, rawToVoltage } from './protocol.ts'
+export { BLE_CONTROL_UUID, BLE_INPUT_STATUS_UUID, BLE_STATUS_UUID, BLE_UUIDS, HARDWARE_SAMPLE_RATE, HARDWARE_SAMPLE_INTERVAL_SECONDS, RAW_ADC_MAXIMUM, APPROXIMATE_INPUT_MAXIMUM_VOLTS, BlePacketDecoder, parseCalibrationMetadata, rawToVoltage } from './protocol.ts'
 export type { C3Metadata, CalibrationMetadata } from './protocol'
 
 export const CONNECTION_STAGES: Record<ConnectionStage, string> = {
@@ -33,7 +33,7 @@ function captureCounters() {
 function initialStatus(captureId = 0): HardwareStatus {
   return {
     ...captureCounters(), captureId, status: 'disconnected', stage: 'idle', deviceName: null,
-    error: null, controlError: null, metadata: null, deviceState: null, pendingMode: null,
+    error: null, controlError: null, metadata: null, deviceState: null, pendingMode: null, pendingInput: null,
     hardwareSampleRate: HARDWARE_SAMPLE_RATE, approximateVoltage: true, voltageSource: CLASSIC_VOLTAGE_SOURCE, calibrationMessage: null,
   }
 }
@@ -74,8 +74,10 @@ export class Esp32Bluetooth {
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   onSamples = (listener: (samples: HardwareSample[]) => void) => { this.sampleListeners.add(listener); return () => { this.sampleListeners.delete(listener) } }
   private update(values: Partial<HardwareStatus>) { this.state = { ...this.state, ...values }; this.listeners.forEach(listener => listener()) }
+  private get pendingControl() { return this.state.pendingMode !== null || this.state.pendingInput !== null }
+  private get channelSelection() { return this.state.metadata?.version === 2 && this.state.metadata.pcf.channelSelection === true }
   private readonly received = (event: Event) => {
-    if (event.currentTarget !== this.characteristic || this.state.status !== 'connected' || this.state.pendingMode) return
+    if (event.currentTarget !== this.characteristic || this.state.status !== 'connected' || this.pendingControl) return
     const value = this.characteristic?.value, notificationCount = this.state.notificationCount + 1
     const { deviceState, metadata, hardwareSampleRate } = this.state
     let samples: HardwareSample[]
@@ -83,7 +85,11 @@ export class Esp32Bluetooth {
       if (!value) throw new RangeError('Invalid data packet: notification has no payload')
       if (deviceState && value.byteLength >= 4) {
         const format = value.getUint8(3)
-        if ((format & 3) !== 0 && format !== (deviceState.epoch << 2 | C3_MODE_IDS[deviceState.mode])) return
+        if ((format & 3) !== 0 && format !== (deviceState.epoch << 2 | C3_MODE_IDS[deviceState.mode])) {
+          const epochAdvance = ((format >> 2) - deviceState.epoch + 64) % 64
+          if (epochAdvance > 0 && epochAdvance < 32) void this.refreshDeviceStatus()
+          return
+        }
       }
       samples = this.decoder.decode(value, metadata)
     } catch (error) { this.update({ notificationCount, invalidPackets: this.state.invalidPackets + 1, error: error instanceof Error ? error.message : 'Invalid data packet received from ESP32.' }); return }
@@ -102,7 +108,7 @@ export class Esp32Bluetooth {
   private readonly disconnected = (event: Event) => {
     if (event.currentTarget !== this.device) return
     this.attempt++; this.cleanup()
-    this.update({ status: 'disconnected', stage: this.state.status === 'connected' ? 'connection' : this.state.stage, pendingMode: null, error: 'ESP32 disconnected. Select Connect ESP32 to reconnect.' })
+    this.update({ status: 'disconnected', stage: this.state.status === 'connected' ? 'connection' : this.state.stage, pendingMode: null, pendingInput: null, error: 'ESP32 disconnected. Select Connect ESP32 to reconnect.' })
   }
   private cleanup() {
     this.characteristic?.removeEventListener('characteristicvaluechanged', this.received)
@@ -114,7 +120,7 @@ export class Esp32Bluetooth {
     const previous = this.state.deviceState
     const metadata = this.state.metadata
     if (metadata?.version !== 2) return
-    if (previous && (previous.mode !== deviceState.mode || previous.epoch !== deviceState.epoch)) {
+    if (previous && (previous.mode !== deviceState.mode || previous.epoch !== deviceState.epoch || previous.inputChannel !== deviceState.inputChannel)) {
       this.decoder = new BlePacketDecoder()
       this.samples.length = 0
       this.update({ ...captureCounters(), captureId: this.state.captureId + 1, error: null, deviceState, hardwareSampleRate: sampleRateForMode(metadata, deviceState.mode) })
@@ -125,11 +131,11 @@ export class Esp32Bluetooth {
 
   async refreshDeviceStatus(): Promise<void> {
     const deviceStatus = this.deviceStatus
-    if (!deviceStatus || this.state.status !== 'connected' || this.controlBusy || this.state.pendingMode) return
+    if (!deviceStatus || this.state.status !== 'connected' || this.controlBusy || this.pendingControl) return
     const attempt = this.attempt
     this.controlBusy = true
     try {
-      const deviceState = parseC3DeviceState(await deviceStatus.readValue())
+      const deviceState = parseC3DeviceState(await deviceStatus.readValue(), this.channelSelection)
       if (attempt !== this.attempt) return
       this.applyDeviceState(deviceState)
       if (this.state.controlError?.startsWith('Sensor status')) this.update({ controlError: null })
@@ -140,33 +146,44 @@ export class Esp32Bluetooth {
     }
   }
 
-  async setAcquisitionMode(mode: C3Mode): Promise<void> {
+  setAcquisitionMode(mode: C3Mode): Promise<void> {
+    return this.changeAcquisition(mode, null)
+  }
+
+  setInputChannel(channel: number): Promise<void> {
+    if (!this.channelSelection || !Number.isInteger(channel) || channel < 0 || channel > 3) return Promise.resolve()
+    return this.changeAcquisition('analog', channel)
+  }
+
+  private async changeAcquisition(mode: C3Mode, channel: number | null): Promise<void> {
     const control = this.control, deviceStatus = this.deviceStatus, previous = this.state.deviceState
-    if (!control?.writeValueWithResponse || !deviceStatus || !previous || this.state.status !== 'connected' || this.state.pendingMode || previous.mode === mode) return
+    if (!control?.writeValueWithResponse || !deviceStatus || !previous || this.state.status !== 'connected' || this.pendingControl) return
+    if (previous.mode === mode && (channel === null || previous.inputChannel === channel)) return
     const attempt = this.attempt
-    this.update({ pendingMode: mode, controlError: null })
+    this.update({ pendingMode: channel === null ? mode : null, pendingInput: channel, controlError: null })
     // Let a status poll finish before writing. Web Bluetooth serializes GATT requests.
     while (this.controlBusy && attempt === this.attempt) await new Promise(resolve => setTimeout(resolve, 25))
     if (attempt !== this.attempt) return
     this.controlBusy = true
     try {
-      await control.writeValueWithResponse(Uint8Array.of(C3_MODE_IDS[mode]))
+      await control.writeValueWithResponse(Uint8Array.of(channel === null ? C3_MODE_IDS[mode] : C3_INPUT_COMMAND_BASE + channel))
       for (let i = 0; i < 30 && attempt === this.attempt; i++) {
-        const deviceState = parseC3DeviceState(await deviceStatus.readValue())
+        const deviceState = parseC3DeviceState(await deviceStatus.readValue(), this.channelSelection)
         if (attempt !== this.attempt) return
-        if (deviceState.mode === mode && deviceState.epoch !== previous.epoch) {
+        if (deviceState.mode === mode && deviceState.epoch !== previous.epoch &&
+            (channel === null || deviceState.inputChannel === channel)) {
           this.applyDeviceState(deviceState)
           return
         }
         await new Promise(resolve => setTimeout(resolve, 30))
       }
-      throw new Error('The board did not confirm the requested acquisition mode.')
+      throw new Error(channel === null ? 'The board did not confirm the requested acquisition mode.' : 'The board did not confirm the requested PCF8591 input.')
     } catch (error) {
-      if (attempt === this.attempt) this.update({ controlError: error instanceof Error ? error.message : 'ESP32-C3 mode switch failed.' })
+      if (attempt === this.attempt) this.update({ controlError: error instanceof Error ? error.message : 'ESP32-C3 acquisition change failed.' })
     } finally {
       if (attempt === this.attempt) {
         this.controlBusy = false
-        this.update({ pendingMode: null })
+        this.update({ pendingMode: null, pendingInput: null })
       }
     }
   }
@@ -219,7 +236,7 @@ export class Esp32Bluetooth {
         if (attempt !== this.attempt) return
         if (!control.writeValueWithResponse) throw new Error('This browser does not support acknowledged writes for the ESP32-C3 mode control.')
         this.control = control
-        const deviceStatus = await service.getCharacteristic(BLE_STATUS_UUID)
+        const deviceStatus = await service.getCharacteristic(this.channelSelection ? BLE_INPUT_STATUS_UUID : BLE_STATUS_UUID)
         if (attempt !== this.attempt) return
         this.deviceStatus = deviceStatus
       }
@@ -229,7 +246,7 @@ export class Esp32Bluetooth {
       if (attempt !== this.attempt) return
       if (this.deviceStatus) {
         this.update({ stage: 'sensor' })
-        const deviceState = parseC3DeviceState(await this.deviceStatus.readValue())
+        const deviceState = parseC3DeviceState(await this.deviceStatus.readValue(), this.channelSelection)
         if (attempt !== this.attempt) return
         this.applyDeviceState(deviceState)
       }
@@ -247,6 +264,6 @@ export class Esp32Bluetooth {
     this.attempt++
     const device = this.device
     this.cleanup(); device?.gatt?.disconnect()
-    this.update({ status: 'disconnected', stage: 'idle', pendingMode: null, error: null, controlError: null })
+    this.update({ status: 'disconnected', stage: 'idle', pendingMode: null, pendingInput: null, error: null, controlError: null })
   }
 }

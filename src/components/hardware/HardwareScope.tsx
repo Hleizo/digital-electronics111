@@ -23,12 +23,12 @@ interface Props {
   capture: Esp32Bluetooth['capture']
   sampleRate: number
   windowSeconds: number
-  receiving: boolean
+  live: boolean
 }
 
 const colors: Record<Accent, string> = { green: '#448268', amber: '#b36b38', purple: '#715993', cyan: '#317a86' }
 
-export function HardwareScope({ channel, title, subtitle, unit, upperLimit, autoScale, traces, capture, sampleRate, windowSeconds, receiving }: Props) {
+export function HardwareScope({ channel, title, subtitle, unit, upperLimit, autoScale, traces, capture, sampleRate, windowSeconds, live }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const axisRef = useRef<HTMLDivElement>(null)
   const id = `panel-${channel}`
@@ -52,7 +52,7 @@ export function HardwareScope({ channel, title, subtitle, unit, upperLimit, auto
       if (autoScale) {
         const values = visible.flatMap(sample => traces.map(trace => trace.value(sample)).filter(value => value !== null))
         const minimum = Math.min(...values), maximum = Math.max(...values)
-        const margin = Math.max(8, (maximum - minimum) * .08)
+        const margin = Math.max(1, (maximum - minimum) * .1)
         if (values.length) {
           low = Math.max(0, Math.floor(minimum - margin))
           high = Math.min(upperLimit, Math.ceil(maximum + margin))
@@ -105,9 +105,9 @@ export function HardwareScope({ channel, title, subtitle, unit, upperLimit, auto
     const observer = new ResizeObserver(resize)
     observer.observe(canvas)
     resize()
-    const unsubscribe = receiving ? subscribeFrame(render) : undefined
+    const unsubscribe = live ? subscribeFrame(render) : undefined
     return () => { unsubscribe?.(); observer.disconnect() }
-  }, [autoScale, capture, receiving, sampleRate, traces, unit, upperLimit, windowSeconds])
+  }, [autoScale, capture, live, sampleRate, traces, unit, upperLimit, windowSeconds])
 
   return <section className={`scope-panel accent-${traces[0].accent}`} aria-labelledby={id}>
     <div className="scope-heading"><div className="scope-title"><span className="channel-badge">{channel}</span><div><h3 id={id}>{title}</h3><p>{subtitle}</p></div></div></div>

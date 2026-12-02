@@ -8,6 +8,8 @@ export const BLE_UUIDS = {
 } as const
 export const BLE_CONTROL_UUID = '9d2f0004-7d9a-4b6f-8c20-1a5d3e700001'
 export const BLE_STATUS_UUID = '9d2f0005-7d9a-4b6f-8c20-1a5d3e700001'
+export const BLE_INPUT_STATUS_UUID = '9d2f0006-7d9a-4b6f-8c20-1a5d3e700001'
+export const C3_INPUT_COMMAND_BASE = 0x10
 export const HARDWARE_SAMPLE_RATE = 100
 export const HARDWARE_SAMPLE_INTERVAL_SECONDS = 1 / HARDWARE_SAMPLE_RATE
 export const RAW_ADC_MAXIMUM = 4095
@@ -22,7 +24,7 @@ export interface CalibrationMetadata {
 export interface C3Metadata {
   version: 2
   board: 'esp32-c3'
-  pcf: { address: number; bits: 8; inputChannel: number; loopbackChannel: number | null; referenceMv: number; sampleRateHz: number }
+  pcf: { address: number; bits: 8; inputChannel: number; loopbackChannel: number | null; referenceMv: number; sampleRateHz: number; channelSelection?: true }
   ppg: { address: 0x57; bits: 18; sampleRateHz: number; countsPerDacCode: number; baselineSamples: number }
 }
 export type FirmwareMetadata = CalibrationMetadata | C3Metadata
@@ -36,13 +38,16 @@ export function sampleRateForMode(metadata: C3Metadata, mode: C3Mode) {
   return mode === 'analog' ? metadata.pcf.sampleRateHz : metadata.ppg.sampleRateHz
 }
 
-export function parseC3DeviceState(value: DataView): C3DeviceState {
-  if (value.byteLength !== 4) throw new RangeError('Expected four bytes of ESP32-C3 device status')
+export function parseC3DeviceState(value: DataView, channelSelection = false): C3DeviceState {
+  if (value.byteLength !== (channelSelection ? 5 : 4)) throw new RangeError('Unexpected ESP32-C3 device status length')
   const mode = C3_MODES[value.getUint8(0)]
   const epoch = value.getUint8(1)
   const pcf = SENSOR_HEALTH[value.getUint8(2)], ppg = SENSOR_HEALTH[value.getUint8(3)]
   if (!mode || epoch > 63 || !pcf || !ppg) throw new RangeError('Invalid ESP32-C3 mode or sensor status')
-  return { mode, epoch, pcf, ppg }
+  if (!channelSelection) return { mode, epoch, pcf, ppg }
+  const inputChannel = value.getUint8(4)
+  if (inputChannel > 3) throw new RangeError('Invalid PCF8591 input channel')
+  return { mode, epoch, pcf, ppg, inputChannel }
 }
 
 /** A device explicitly contradicting the reference protocol cannot safely use
@@ -93,6 +98,7 @@ export function parseFirmwareMetadata(value: DataView): FirmwareMetadata {
       pcf.bits !== 8 || !integerIn(pcf.address, 0x48, 0x4f) || !integerIn(pcf.inputChannel, 0, 3) ||
       (pcf.loopbackChannel !== null && (!integerIn(pcf.loopbackChannel, 0, 3) || pcf.loopbackChannel === pcf.inputChannel)) ||
       !integerIn(pcf.referenceMv, 1, 6000) || !integerIn(pcf.sampleRateHz, 1, MAX_SAMPLING_FREQUENCY) ||
+      (pcf.channelSelection !== undefined && pcf.channelSelection !== true) ||
       ppg.address !== 0x57 || ppg.bits !== 18 || !integerIn(ppg.sampleRateHz, 1, MAX_SAMPLING_FREQUENCY) ||
       !integerIn(ppg.countsPerDacCode, 1, OPTICAL_MAXIMUM) || !integerIn(ppg.baselineSamples, 1, 65535)) {
     throw new UnsupportedHardwareConfigurationError('ESP32-C3 metadata is invalid. Flash the matching firmware.')
@@ -100,7 +106,7 @@ export function parseFirmwareMetadata(value: DataView): FirmwareMetadata {
   return {
     version: 2,
     board: data.board,
-    pcf: { address: pcf.address, bits: pcf.bits, inputChannel: pcf.inputChannel, loopbackChannel: pcf.loopbackChannel, referenceMv: pcf.referenceMv, sampleRateHz: pcf.sampleRateHz },
+    pcf: { address: pcf.address, bits: pcf.bits, inputChannel: pcf.inputChannel, loopbackChannel: pcf.loopbackChannel, referenceMv: pcf.referenceMv, sampleRateHz: pcf.sampleRateHz, ...(pcf.channelSelection === true && { channelSelection: true }) },
     ppg: { address: ppg.address, bits: ppg.bits, sampleRateHz: ppg.sampleRateHz, countsPerDacCode: ppg.countsPerDacCode, baselineSamples: ppg.baselineSamples },
   }
 }

@@ -69,20 +69,20 @@ const instrumentation = `
   window.requestAnimationFrame=fn=>{let id;id=raf(t=>{window.probe.pendingFrames.delete(id);fn(t)});window.probe.pendingFrames.add(id);return id};
   window.cancelAnimationFrame=id=>{window.probe.pendingFrames.delete(id);return cancel(id)};
   for(const method of ['clearRect','arc']) {const original=CanvasRenderingContext2D.prototype[method];CanvasRenderingContext2D.prototype[method]=function(...args){if(method==='arc'&&!window.probe.capturePoints)return original.apply(this,args);const id=this.canvas.closest('.scope-panel')?.getAttribute('aria-labelledby');if(id){if(method==='clearRect'){window.probe.frames[id]=(window.probe.frames[id]||0)+1;window.probe.points[id]=[]}else if(window.probe.points[id]?.length<22000)window.probe.points[id].push([args[0],args[1]])}return original.apply(this,args)}};
-  const UUID={service:'9d2f0001-7d9a-4b6f-8c20-1a5d3e700001',data:'9d2f0002-7d9a-4b6f-8c20-1a5d3e700001',metadata:'9d2f0003-7d9a-4b6f-8c20-1a5d3e700001',control:'9d2f0004-7d9a-4b6f-8c20-1a5d3e700001',status:'9d2f0005-7d9a-4b6f-8c20-1a5d3e700001'};
-  const fixture={requests:0,starts:0,calibrated:false,c3:false,mode:1,epoch:1,pcf:2,ppg:2,device:null,data:null,interval:null};
+  const UUID={service:'9d2f0001-7d9a-4b6f-8c20-1a5d3e700001',data:'9d2f0002-7d9a-4b6f-8c20-1a5d3e700001',metadata:'9d2f0003-7d9a-4b6f-8c20-1a5d3e700001',control:'9d2f0004-7d9a-4b6f-8c20-1a5d3e700001',status:'9d2f0006-7d9a-4b6f-8c20-1a5d3e700001'};
+  const fixture={requests:0,starts:0,calibrated:false,c3:false,mode:1,epoch:1,inputChannel:0,pcf:2,ppg:2,device:null,data:null,interval:null};
   fixture.metadata=()=>fixture.c3
-    ? {version:2,board:'esp32-c3',pcf:{address:72,bits:8,inputChannel:0,loopbackChannel:2,referenceMv:3300,sampleRateHz:100},ppg:{address:87,bits:18,sampleRateHz:50,countsPerDacCode:16,baselineSamples:64}}
+    ? {version:2,board:'esp32-c3',pcf:{address:72,bits:8,inputChannel:0,loopbackChannel:2,referenceMv:3300,sampleRateHz:100,channelSelection:true},ppg:{address:87,bits:18,sampleRateHz:50,countsPerDacCode:16,baselineSamples:64}}
     : {version:1,sampleRateHz:100,rawBits:12,adcPin:34,attenuationDb:11,calibrated:true,source:'Explicit mock eFuse calibration',points:[[0,100],[4095,2800]]};
   class Characteristic extends EventTarget {
     constructor(id){super();this.id=id}
     async startNotifications(){fixture.starts++;return this}
     async readValue(){
-      if(this.id===UUID.status)return new DataView(Uint8Array.of(fixture.mode,fixture.epoch,fixture.pcf,fixture.ppg).buffer);
+      if(this.id===UUID.status)return new DataView(Uint8Array.of(fixture.mode,fixture.epoch,fixture.pcf,fixture.ppg,fixture.inputChannel).buffer);
       if(!fixture.c3&&!fixture.calibrated)throw Error('No metadata fixture');
       const bytes=new TextEncoder().encode(JSON.stringify(fixture.metadata()));return new DataView(bytes.buffer);
     }
-    async writeValueWithResponse(value){if(this.id===UUID.control){fixture.mode=value[0];fixture.epoch=(fixture.epoch+1)&63}}
+    async writeValueWithResponse(value){if(this.id===UUID.control){if(value[0]>=0x10){fixture.inputChannel=value[0]-0x10;fixture.mode=1}else fixture.mode=value[0];fixture.epoch=(fixture.epoch+1)&63}}
     notify(value){this.value=value;this.dispatchEvent(new Event('characteristicvaluechanged'))}
   }
   const adapter={

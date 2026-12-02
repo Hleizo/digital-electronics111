@@ -13,7 +13,7 @@ export function useBluetooth(mode: OperatingMode) {
       if (next.status !== previous.status || next.stage !== previous.stage || next.error !== previous.error ||
           next.controlError !== previous.controlError || next.deviceName !== previous.deviceName ||
           next.metadata !== previous.metadata || next.deviceState !== previous.deviceState ||
-          next.pendingMode !== previous.pendingMode || next.captureId !== previous.captureId) {
+          next.pendingMode !== previous.pendingMode || next.pendingInput !== previous.pendingInput || next.captureId !== previous.captureId) {
         setSnapshot(next)
         setNow(performance.now())
       }
@@ -37,5 +37,5 @@ export function useBluetooth(mode: OperatingMode) {
   }, [client, snapshot.status, snapshot.metadata])
   const ageSeconds = snapshot.lastPacketAt === null ? null : Math.max(0, (now - snapshot.lastPacketAt) / 1000)
   const sampleAge = snapshot.lastSampleAt === null ? Infinity : (now - snapshot.lastSampleAt) / 1000
-  return { client, snapshot, ageSeconds, receiving: snapshot.status === 'connected' && !snapshot.pendingMode && sampleAge < 1, support: getBluetoothSupport() }
+  return { client, snapshot, ageSeconds, receiving: snapshot.status === 'connected' && sampleAge < 1, support: getBluetoothSupport() }
 }

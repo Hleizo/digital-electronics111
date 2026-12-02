@@ -34,6 +34,7 @@ constexpr char DATA_UUID[] = "9d2f0002-7d9a-4b6f-8c20-1a5d3e700001";
 constexpr char METADATA_UUID[] = "9d2f0003-7d9a-4b6f-8c20-1a5d3e700001";
 constexpr char CONTROL_UUID[] = "9d2f0004-7d9a-4b6f-8c20-1a5d3e700001";
 constexpr char STATUS_UUID[] = "9d2f0005-7d9a-4b6f-8c20-1a5d3e700001";
+constexpr char INPUT_STATUS_UUID[] = "9d2f0006-7d9a-4b6f-8c20-1a5d3e700001";
 constexpr uint32_t I2C_CLOCK_HZ = 100000; // PCF8591 uses standard-mode I2C.
 constexpr uint8_t MAX_ADDRESS = 0x57;
 constexpr uint8_t MAX_FIFO_OVERFLOW = 0x05;
@@ -59,6 +60,9 @@ constexpr uint8_t DAC_VALID = 1;
 constexpr uint8_t LOOPBACK_VALID = 2;
 constexpr uint8_t ANALOG_BATCH_SIZE = 4;
 constexpr uint8_t PPG_BATCH_SIZE = 2;
+constexpr uint8_t INPUT_COMMAND_BASE = 0x10;
+constexpr uint8_t PCF_CHANNEL_COUNT = 4;
+constexpr uint32_t INPUT_SCAN_MS = 50;
 
 static_assert(SDA_PIN != SCL_PIN, "SDA and SCL must be separate GPIOs");
 static_assert(PCF_ADDRESS >= 0x48 && PCF_ADDRESS <= 0x4f, "Check the PCF8591 address straps");
@@ -101,17 +105,22 @@ MAX30105 optical;
 #if ESP_ARDUINO_VERSION_MAJOR >= 4
 BLECharacteristic dataCharacteristic;
 BLECharacteristic statusCharacteristic;
+BLECharacteristic inputStatusCharacteristic;
 #else
 BLECharacteristic *dataCharacteristic = nullptr;
 BLECharacteristic *statusCharacteristic = nullptr;
+BLECharacteristic *inputStatusCharacteristic = nullptr;
 std::atomic<bool> restartAdvertising{false};
 #endif
 std::atomic<bool> connected{false};
 std::atomic<bool> subscribed{false};
-std::atomic<uint8_t> requestedMode{0};
+std::atomic<uint8_t> requestedControl{0};
 uint32_t lastPublishedStatus = UINT32_MAX;
 Mode mode = STARTUP_MODE;
 uint8_t epoch = 0;
+uint8_t inputChannel = PCF_INPUT_CHANNEL;
+bool scanningInputs = false;
+uint32_t lastInputScanAt = 0;
 SensorHealth pcf = Missing;
 SensorHealth maxSensor = Missing;
 bool i2cReady = false;
@@ -142,11 +151,14 @@ DacResult lastDac;
 void publishStatus() {
   const uint32_t status = uint32_t(mode) | uint32_t(epoch) << 8 | uint32_t(pcf) << 16 | uint32_t(maxSensor) << 24;
   if (!statusCharacteristic || status == lastPublishedStatus) return;
-  const uint8_t value[] = {uint8_t(mode), epoch, uint8_t(pcf), uint8_t(maxSensor)};
+  // The extended characteristic reports the input atomically with the capture epoch.
+  const uint8_t value[] = {uint8_t(mode), epoch, uint8_t(pcf), uint8_t(maxSensor), inputChannel};
 #if ESP_ARDUINO_VERSION_MAJOR >= 4
-  statusCharacteristic.setValue(value, sizeof(value));
+  statusCharacteristic.setValue(value, 4);
+  inputStatusCharacteristic.setValue(value, sizeof(value));
 #else
-  statusCharacteristic->setValue(value, sizeof(value));
+  statusCharacteristic->setValue(value, 4);
+  inputStatusCharacteristic->setValue(value, sizeof(value));
 #endif
   lastPublishedStatus = status;
 }
@@ -158,12 +170,13 @@ void onBleConnected() {
 
 void onBleDisconnected() {
   subscribed.store(false);
-  requestedMode.store(0);
+  requestedControl.store(0);
   connected.store(false);
 }
 
-void requestMode(uint8_t command) {
-  if (command >= Analog && command <= PpgDac) requestedMode.store(command);
+void requestControl(uint8_t command) {
+  if ((command >= Analog && command <= PpgDac) ||
+      (command >= INPUT_COMMAND_BASE && command < INPUT_COMMAND_BASE + PCF_CHANNEL_COUNT)) requestedControl.store(command);
 }
 
 #if ESP_ARDUINO_VERSION_MAJOR < 4
@@ -194,7 +207,7 @@ class SubscriptionCallbacks : public BLEDescriptorCallbacks {
 
 class ControlCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *characteristic) override {
-    if (characteristic->getLength() == 1) requestMode(characteristic->getData()[0]);
+    if (characteristic->getLength() == 1) requestControl(characteristic->getData()[0]);
   }
 };
 #endif
@@ -231,7 +244,7 @@ bool readPcf(uint8_t channel, bool dacEnabled, uint8_t &code) {
 
 bool writePcfDac(uint8_t code) {
   sensorBus.beginTransmission(PCF_ADDRESS);
-  sensorBus.write(PCF_DAC_ENABLE | PCF_INPUT_CHANNEL);
+  sensorBus.write(PCF_DAC_ENABLE | inputChannel);
   sensorBus.write(code);
   return sensorBus.endTransmission() == 0;
 }
@@ -247,7 +260,7 @@ bool readOpticalRegisters(uint8_t reg, uint8_t *bytes, size_t count) {
 SensorHealth initializePcf() {
   if (!responds(PCF_ADDRESS)) return Missing;
   uint8_t testCode;
-  return readPcf(PCF_INPUT_CHANNEL, false, testCode) ? Ready : InitFailed;
+  return readPcf(inputChannel, false, testCode) ? Ready : InitFailed;
 }
 
 SensorHealth initializeOptical() {
@@ -306,17 +319,29 @@ void retrySensorInitialization() {
   }
 }
 
+bool analogDacEnabled() {
+  return !ENABLE_DAC_LOOPBACK || inputChannel != LOOPBACK_CHANNEL;
+}
+
 void setMode(Mode next) {
+  scanningInputs = false;
   mode = next;
   epoch = (epoch + 1) & 0x3f;
   sequence = 0;
   batchCount = 0;
   haveSample = false;
   haveBaseline = false;
-  if (initialized(pcf) && mode == Ppg && !selectPcfChannel(PCF_INPUT_CHANNEL, false)) pcf = TransferFailed;
+  if (initialized(pcf) && (mode == Ppg || (mode == Analog && !analogDacEnabled())) &&
+      !selectPcfChannel(inputChannel, false)) pcf = TransferFailed;
   nextAnalogAt = micros() + ANALOG_INTERVAL_US;
   publishStatus();
   if (SERIAL_DIAGNOSTICS) Serial.printf("Acquisition mode %u, epoch %u\n", mode, epoch);
+}
+
+void setAnalogInput(uint8_t channel) {
+  if (mode == Analog && channel == inputChannel && !scanningInputs) return;
+  inputChannel = channel;
+  setMode(Analog);
 }
 
 void sendBatch() {
@@ -364,10 +389,31 @@ void printPlotSample(const char *firstLabel, uint32_t first, const char *secondL
   constexpr int MAX_LINE_BYTES = sizeof("RED:262143\tIR:262143\r\n") - 1;
   if (SERIAL_DIAGNOSTICS || Serial.availableForWrite() < MAX_LINE_BYTES) return;
   Serial.print(firstLabel);
+  if (!secondLabel) { Serial.println(first); return; }
   Serial.print(first);
   Serial.print('\t');
   Serial.print(secondLabel);
   Serial.println(second);
+}
+
+void scanAnalogInputs() {
+  const uint32_t now = millis();
+  if (!initialized(pcf) || now - lastInputScanAt < INPUT_SCAN_MS) return;
+  lastInputScanAt = now;
+  uint8_t codes[PCF_CHANNEL_COUNT];
+  for (uint8_t channel = 0; channel < PCF_CHANNEL_COUNT; ++channel) {
+    if (!readPcf(channel, false, codes[channel])) { pcf = TransferFailed; return; }
+  }
+  pcf = Ready;
+  if (Serial.availableForWrite() < int(sizeof("AIN0:255\tAIN1:255\tAIN2:255\tAIN3:255\r\n") - 1)) return;
+  for (uint8_t channel = 0; channel < PCF_CHANNEL_COUNT; ++channel) {
+    Serial.print("AIN");
+    Serial.print(channel);
+    Serial.print(':');
+    Serial.print(codes[channel]);
+    if (channel + 1 < PCF_CHANNEL_COUNT) Serial.print('\t');
+  }
+  Serial.println();
 }
 
 DacResult driveDac(uint8_t code) {
@@ -395,15 +441,18 @@ void sampleAnalog() {
   const uint32_t missed = (now - nextAnalogAt) / ANALOG_INTERVAL_US;
   if (missed) skipSlots(missed);
   nextAnalogAt += (missed + 1) * ANALOG_INTERVAL_US;
-  if (!readPcf(PCF_INPUT_CHANNEL, true, lastAdc)) {
+  const bool driveOutput = analogDacEnabled();
+  if (!readPcf(inputChannel, driveOutput, lastAdc)) {
     pcf = TransferFailed;
     skipSlots(1);
     return;
   }
-  lastDac = driveDac(lastAdc);
+  pcf = Ready;
+  lastDac = driveOutput ? driveDac(lastAdc) : DacResult{};
   const uint8_t record[] = {lastAdc, lastDac.code, lastDac.readback, lastDac.flags};
   appendSample(record, sizeof(record), ANALOG_BATCH_SIZE);
   if (lastDac.flags & DAC_VALID) printPlotSample("ADC:", lastAdc, "DAC:", lastDac.code);
+  else if (!driveOutput) printPlotSample("ADC:", lastAdc, nullptr, 0);
 }
 
 uint8_t opticalDacCode(uint32_t ir) {
@@ -469,7 +518,7 @@ void sampleOptical() {
   while (optical.available()) {
     // SparkFun 1.1.2 stores a new record after the current tail.
     optical.nextSample();
-    if (mode != Analog) appendPpgSample(optical.getFIFORed(), optical.getFIFOIR());
+    if (mode != Analog && !scanningInputs) appendPpgSample(optical.getFIFORed(), optical.getFIFOIR());
   }
 }
 
@@ -479,7 +528,7 @@ String firmwareMetadata() {
   if (ENABLE_DAC_LOOPBACK) snprintf(loopback, sizeof(loopback), "%u", LOOPBACK_CHANNEL);
   snprintf(value, sizeof(value),
     "{\"version\":2,\"board\":\"esp32-c3\","
-    "\"pcf\":{\"address\":%u,\"bits\":8,\"inputChannel\":%u,\"loopbackChannel\":%s,\"referenceMv\":%u,\"sampleRateHz\":%u},"
+    "\"pcf\":{\"address\":%u,\"bits\":8,\"inputChannel\":%u,\"loopbackChannel\":%s,\"referenceMv\":%u,\"sampleRateHz\":%u,\"channelSelection\":true},"
     "\"ppg\":{\"address\":%u,\"bits\":18,\"sampleRateHz\":%u,\"countsPerDacCode\":%u,\"baselineSamples\":%u}}",
     PCF_ADDRESS, PCF_INPUT_CHANNEL, loopback, PCF_REFERENCE_MV, ANALOG_SAMPLE_RATE_HZ,
     MAX_ADDRESS, PPG_SAMPLE_RATE_HZ, PPG_COUNTS_PER_DAC_CODE, PPG_BASELINE_SAMPLES);
@@ -513,7 +562,8 @@ void startBluetooth() {
   BLECharacteristic metadata = service.createCharacteristic(BLEUUID(METADATA_UUID), BLEProperty::Read, BLEPermission::ReadOpen);
   BLECharacteristic control = service.createCharacteristic(BLEUUID(CONTROL_UUID), BLEProperty::Write, BLEPermission::WriteOpen);
   statusCharacteristic = service.createCharacteristic(BLEUUID(STATUS_UUID), BLEProperty::Read, BLEPermission::ReadOpen);
-  if (!dataCharacteristic || !metadata || !control || !statusCharacteristic) {
+  inputStatusCharacteristic = service.createCharacteristic(BLEUUID(INPUT_STATUS_UUID), BLEProperty::Read, BLEPermission::ReadOpen);
+  if (!dataCharacteristic || !metadata || !control || !statusCharacteristic || !inputStatusCharacteristic) {
     if (SERIAL_DIAGNOSTICS) Serial.println("BioScope BLE characteristic creation failed.");
     return;
   }
@@ -523,7 +573,7 @@ void startBluetooth() {
   control.onWrite([](BLECharacteristic &characteristic, const BLEConnInfo &) {
     size_t length = 0;
     const uint8_t *value = characteristic.getValue(&length);
-    if (length == 1) requestMode(value[0]);
+    if (length == 1) requestControl(value[0]);
   });
   metadata.setValue(firmwareMetadata());
   publishStatus();
@@ -567,6 +617,7 @@ void startBluetooth() {
   service->createCharacteristic(METADATA_UUID, BLECharacteristic::PROPERTY_READ)->setValue(firmwareMetadata());
   service->createCharacteristic(CONTROL_UUID, BLECharacteristic::PROPERTY_WRITE)->setCallbacks(new ControlCallbacks());
   statusCharacteristic = service->createCharacteristic(STATUS_UUID, BLECharacteristic::PROPERTY_READ);
+  inputStatusCharacteristic = service->createCharacteristic(INPUT_STATUS_UUID, BLECharacteristic::PROPERTY_READ);
   publishStatus();
   service->start();
 
@@ -589,7 +640,7 @@ void printDiagnostics() {
     mode, healthLabel(pcf), healthLabel(maxSensor));
   if (!haveSample) Serial.print("waiting for sample ");
   else {
-    if (mode == Analog) Serial.printf("AIN%u ADC=%u ", PCF_INPUT_CHANNEL, lastAdc);
+    if (mode == Analog) Serial.printf("AIN%u ADC=%u ", inputChannel, lastAdc);
     else Serial.printf("RED=%lu IR=%lu optical counts ", static_cast<unsigned long>(lastRed), static_cast<unsigned long>(lastIr));
     if (mode != Ppg) {
       if (lastDac.flags & DAC_VALID) Serial.printf("DAC-written=%u ", lastDac.code);
@@ -630,7 +681,7 @@ void setup() {
     Serial.printf("PCF8591 0x%02X: %s; AIN%u, reference %u mV, AOUT loopback %s\n",
       PCF_ADDRESS, healthLabel(pcf), PCF_INPUT_CHANNEL, PCF_REFERENCE_MV, ENABLE_DAC_LOOPBACK ? "enabled" : "disabled");
     Serial.printf("MAX30102 at 0x%02X: %s; red/IR, %u FIFO records/s\n", MAX_ADDRESS, healthLabel(maxSensor), PPG_SAMPLE_RATE_HZ);
-    Serial.println("Commands when BLE is disconnected: 1=PCF8591, 2=PPG, 3=PPG to DAC.");
+    Serial.println("When BLE is disconnected: 1=PCF8591, 2=PPG, 3=PPG to DAC, a-d=AIN0-AIN3, s=scan inputs.");
   }
   lastSensorRetryAt = millis();
   setMode(STARTUP_MODE);
@@ -641,19 +692,27 @@ void loop() {
 #if ESP_ARDUINO_VERSION_MAJOR < 4
   if (restartAdvertising.exchange(false) && !connected.load()) BLEDevice::startAdvertising();
 #endif
-  const uint8_t requested = requestedMode.exchange(0);
-  if (connected.load() && requested && requested != mode) setMode(static_cast<Mode>(requested));
+  const uint8_t requested = requestedControl.exchange(0);
+  if (connected.load()) {
+    if (scanningInputs) setMode(mode);
+    if (requested >= INPUT_COMMAND_BASE) setAnalogInput(requested - INPUT_COMMAND_BASE);
+    else if (requested && requested != mode) setMode(static_cast<Mode>(requested));
+  }
   while (Serial.available()) {
     const int command = Serial.read();
-    if (!connected.load() && command >= '1' && command <= '3') setMode(static_cast<Mode>(command - '0'));
+    if (connected.load()) continue;
+    if (command >= '1' && command <= '3') setMode(static_cast<Mode>(command - '0'));
+    else if (command >= 'a' && command <= 'd') setAnalogInput(command - 'a');
+    else if (command == 's') scanningInputs = true;
   }
   if (!subscribed.load()) batchCount = 0;
   retrySensorInitialization();
-  if (mode == Analog) sampleAnalog();
+  if (scanningInputs) scanAnalogInputs();
+  else if (mode == Analog) sampleAnalog();
   sampleOptical();
   publishStatus();
   const uint32_t now = millis();
-  if (SERIAL_DIAGNOSTICS && now - lastDiagnosticAt >= 1000) {
+  if (SERIAL_DIAGNOSTICS && !scanningInputs && now - lastDiagnosticAt >= 1000) {
     lastDiagnosticAt = now;
     printDiagnostics();
   }

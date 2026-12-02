@@ -15,8 +15,13 @@ export function InputMode() {
   return <div className="lab-input-mode"><span className="section-index">INPUT SOURCE</span><div className="segmented mode-selector" role="group" aria-label="Input mode">{(['simulation', 'esp32'] as const).map(mode => <button key={mode} type="button" aria-pressed={config.mode === mode} onClick={() => updateConfig({ ...config, mode })}>{mode === 'simulation' ? 'Simulation' : 'ESP32'}</button>)}</div></div>
 }
 export function LabHeading({ number, label, title, children }: { number: string; label: string; title: string; children: ReactNode }) {
-  const { acquisition, config } = useBioScope()
-  return <div className="lab-heading"><div><span className="section-index">{number} / {label}</span><h1>{title}</h1><p>{children}</p></div><div className="lab-session"><InputMode /><span className="session-state" data-state={acquisition.status}><span />{acquisition.status === 'idle' ? 'Ready for acquisition' : acquisition.status === 'live' ? 'Acquisition running' : 'Acquisition paused'} · {config.mode === 'simulation' ? 'Simulation' : 'ESP32'}</span></div></div>
+  const { acquisition, bluetooth, hardwareMode } = useBioScope()
+  const connected = bluetooth.snapshot.status === 'connected'
+  const state = hardwareMode ? bluetooth.receiving ? 'live' : connected ? 'paused' : 'idle' : acquisition.status
+  const description = hardwareMode
+    ? bluetooth.receiving ? 'Hardware streaming' : connected ? 'Waiting for hardware samples' : 'Ready for ESP32'
+    : state === 'idle' ? 'Ready for acquisition' : state === 'live' ? 'Acquisition running' : 'Acquisition paused'
+  return <div className="lab-heading"><div><span className="section-index">{number} / {label}</span><h1>{title}</h1><p>{children}</p></div><div className="lab-session"><InputMode /><span className="session-state" data-state={state}><span />{description} · {hardwareMode ? 'ESP32' : 'Simulation'}</span></div></div>
 }
 export function Settings({ sections }: { sections: ('source' | 'signal' | 'adc' | 'dac' | 'acquisition')[] }) {
   const s = useBioScope()

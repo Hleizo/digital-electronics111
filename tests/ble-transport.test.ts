@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Esp32Bluetooth, BLE_UUIDS, BLE_CONTROL_UUID, BLE_STATUS_UUID } from '../src/services/bluetooth/index.ts'
+import { Esp32Bluetooth, BLE_UUIDS, BLE_CONTROL_UUID, BLE_INPUT_STATUS_UUID, BLE_STATUS_UUID } from '../src/services/bluetooth/index.ts'
 import type { BluetoothAdapter, BluetoothCharacteristic, BluetoothDeviceHandle, BluetoothGattServer, BluetoothService, HardwareSample } from '../src/services/bluetooth/types.ts'
 
 function packet(first: number, readings: number[]) {
@@ -21,24 +21,31 @@ class Characteristic extends EventTarget implements BluetoothCharacteristic {
   async readValue() { if (!this.payload) throw Error('No metadata'); return this.payload }
   notify(value: DataView) { this.value = value; this.dispatchEvent(new Event('characteristicvaluechanged')) }
 }
-function fixture(metadata: DataView | null = json(calibration), c3 = false) {
+function fixture(metadata: DataView | null = json(calibration), c3 = false, selectable = false) {
   const characteristic = new Characteristic()
   const metadataCharacteristic = new Characteristic(metadata ?? undefined)
-  let settings = Uint8Array.of(1, 1, 2, 2)
+  const settings = Uint8Array.of(1, 1, 2, 2, 0)
+  const commands: number[] = []
   const control = new Characteristic()
   const status = new Characteristic()
-  status.readValue = async () => new DataView(settings.buffer)
-  Object.assign(control, { async writeValueWithResponse(value: Uint8Array) { settings = Uint8Array.of(value[0], (settings[1] + 1) & 63, settings[2], settings[3]) } })
+  status.readValue = async () => new DataView(settings.slice(0, selectable ? 5 : 4).buffer)
+  Object.assign(control, { async writeValueWithResponse(value: Uint8Array) {
+    const command = value[0]
+    commands.push(command)
+    settings[0] = command >= 0x10 ? 1 : command
+    settings[1] = (settings[1] + 1) & 63
+    if (command >= 0x10) settings[4] = command - 0x10
+  } })
   const requested: unknown[] = []
   const device = new EventTarget() as BluetoothDeviceHandle
   device.name = c3 ? 'BioScope-ESP32-C3' : 'BioScope-ESP32'
-  const service: BluetoothService = { async getCharacteristic(uuid) { if (uuid===BLE_UUIDS.data) return characteristic; if(uuid===BLE_UUIDS.metadata && metadata) return metadataCharacteristic; if (c3 && uuid === BLE_CONTROL_UUID) return control; if (c3 && uuid === BLE_STATUS_UUID) return status; throw Object.assign(Error('missing characteristic'),{name:'NotFoundError'}) } }
+  const service: BluetoothService = { async getCharacteristic(uuid) { if (uuid===BLE_UUIDS.data) return characteristic; if(uuid===BLE_UUIDS.metadata && metadata) return metadataCharacteristic; if (c3 && uuid === BLE_CONTROL_UUID) return control; if (c3 && uuid === (selectable ? BLE_INPUT_STATUS_UUID : BLE_STATUS_UUID)) return status; throw Object.assign(Error('missing characteristic'),{name:'NotFoundError'}) } }
   const server: BluetoothGattServer = { connected:false,async connect(){this.connected=true;return this},disconnect(){this.connected=false;device.dispatchEvent(new Event('gattserverdisconnected'))},async getPrimaryService(uuid){assert.equal(uuid,BLE_UUIDS.service);return service} }
   device.gatt=server
   const bluetooth: BluetoothAdapter = { async requestDevice(options){requested.push(options);return device} }
   let now=0
   const transport=new Esp32Bluetooth({bluetooth,secureContext:true,now:()=>now})
-  return { transport,characteristic,device,server,requested,control,setSensorHealth(pcf: number, ppg: number){settings[2]=pcf;settings[3]=ppg},setNow(value:number){now=value} }
+  return { transport,characteristic,device,server,requested,control,commands,setSensorHealth(pcf: number, ppg: number){settings[2]=pcf;settings[3]=ppg},setNow(value:number){now=value} }
 }
 
 test('transport never opens a chooser without connect and subscribes to matching GATT notifications', async () => {
@@ -243,4 +250,28 @@ test('C3 missing metadata fails safely and GATT discovery is diagnosed separatel
   noService.server.getPrimaryService = async () => { throw new Error('missing service') }
   await noService.transport.connect()
   assert.equal(noService.transport.snapshot().stage, 'service')
+})
+
+test('C3 reads and acknowledges the selected input with the epoch and discards packets from the prior input', async () => {
+  const metadata = json({ ...c3Metadata, pcf: { ...c3Metadata.pcf, channelSelection: true, loopbackChannel: 2 } })
+  const f = fixture(metadata, true, true)
+  await f.transport.connect()
+  assert.equal(f.transport.snapshot().deviceState?.inputChannel, 0)
+  f.characteristic.notify(frame(0, 0, 1, 5, 239, 239, 237, 3))
+  const capture = f.transport.snapshot().captureId
+
+  await f.transport.setInputChannel(2)
+  assert.deepEqual(f.commands, [0x12])
+  assert.equal(f.transport.snapshot().deviceState?.inputChannel, 2)
+  assert.equal(f.transport.snapshot().captureId, capture + 1)
+  f.characteristic.notify(frame(1, 0, 1, 5, 239, 239, 237, 3))
+  assert.deepEqual(f.transport.capture(), [])
+  f.characteristic.notify(frame(0, 0, 1, 9, 116, 0, 0, 0))
+  assert.deepEqual(f.transport.capture(), [{ kind: 'analog', timeSeconds: 0, raw: 116, voltage: 116 * 3300 / 256000, dac: null }])
+
+  await f.transport.setAcquisitionMode('ppg')
+  await f.transport.setAcquisitionMode('analog')
+  assert.equal(f.transport.snapshot().deviceState?.inputChannel, 2)
+  await f.transport.setInputChannel(4)
+  assert.deepEqual(f.commands, [0x12, 2, 1])
 })
