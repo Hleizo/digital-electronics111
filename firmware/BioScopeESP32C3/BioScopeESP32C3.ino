@@ -50,6 +50,10 @@ constexpr uint8_t PPG_FIFO_DEPTH = 32;
 constexpr uint32_t ANALOG_INTERVAL_US = 1000000UL / ANALOG_SAMPLE_RATE_HZ;
 constexpr uint32_t PPG_POLL_INTERVAL_US = 5000;
 constexpr uint32_t SENSOR_RETRY_MS = 1000;
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+constexpr uint32_t ADVERTISING_RETRY_MS = 250;
+constexpr uint8_t DISCONNECT_COMMAND = 0x20;
+#endif
 constexpr uint8_t PPG_LED_CURRENT = 0x3f;
 constexpr uint16_t PPG_PULSE_WIDTH_US = 411;
 constexpr uint16_t PPG_ADC_RANGE_NA = 16384;
@@ -106,14 +110,16 @@ MAX30105 optical;
 BLECharacteristic dataCharacteristic;
 BLECharacteristic statusCharacteristic;
 BLECharacteristic inputStatusCharacteristic;
+BLEAdvertising advertising;
+uint32_t lastAdvertisingAttempt = 0;
 #else
 BLECharacteristic *dataCharacteristic = nullptr;
 BLECharacteristic *statusCharacteristic = nullptr;
 BLECharacteristic *inputStatusCharacteristic = nullptr;
-std::atomic<bool> restartAdvertising{false};
 #endif
 std::atomic<bool> connected{false};
 std::atomic<bool> subscribed{false};
+std::atomic<bool> restartAdvertising{false};
 std::atomic<uint8_t> requestedControl{0};
 uint32_t lastPublishedStatus = UINT32_MAX;
 Mode mode = STARTUP_MODE;
@@ -172,6 +178,7 @@ void onBleDisconnected() {
   subscribed.store(false);
   requestedControl.store(0);
   connected.store(false);
+  restartAdvertising.store(true);
 }
 
 void requestControl(uint8_t command) {
@@ -186,7 +193,6 @@ class ServerCallbacks : public BLEServerCallbacks {
   }
   void onDisconnect(BLEServer *) override {
     onBleDisconnected();
-    restartAdvertising.store(true);
   }
 };
 
@@ -528,6 +534,9 @@ String firmwareMetadata() {
   if (ENABLE_DAC_LOOPBACK) snprintf(loopback, sizeof(loopback), "%u", LOOPBACK_CHANNEL);
   snprintf(value, sizeof(value),
     "{\"version\":2,\"board\":\"esp32-c3\","
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+    "\"disconnectCommand\":true,"
+#endif
     "\"pcf\":{\"address\":%u,\"bits\":8,\"inputChannel\":%u,\"loopbackChannel\":%s,\"referenceMv\":%u,\"sampleRateHz\":%u,\"channelSelection\":true},"
     "\"ppg\":{\"address\":%u,\"bits\":18,\"sampleRateHz\":%u,\"countsPerDacCode\":%u,\"baselineSamples\":%u}}",
     PCF_ADDRESS, PCF_INPUT_CHANNEL, loopback, PCF_REFERENCE_MV, ANALOG_SAMPLE_RATE_HZ,
@@ -536,6 +545,17 @@ String firmwareMetadata() {
 }
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 4
+void startAdvertising() {
+  lastAdvertisingAttempt = millis();
+  const BTStatus started = advertising.start();
+  if (!started) {
+    restartAdvertising.store(true);
+    if (SERIAL_DIAGNOSTICS) Serial.printf("BLE advertising failed: %s\n", started.toString());
+    return;
+  }
+  if (SERIAL_DIAGNOSTICS) Serial.printf("Advertising %s, service %s\n", DEVICE_NAME, SERVICE_UUID);
+}
+
 void startBluetooth() {
   const BTStatus initialized = BLE.begin(DEVICE_NAME);
   if (!initialized) {
@@ -550,7 +570,8 @@ void startBluetooth() {
   }
   server.onConnect([](BLEServer &, const BLEConnInfo &) { onBleConnected(); });
   server.onDisconnect([](BLEServer &, const BLEConnInfo &, uint8_t) { onBleDisconnected(); });
-  server.advertiseOnDisconnect(true);
+  // Restart from the Arduino loop so the BLE host can finish the disconnect.
+  server.advertiseOnDisconnect(false);
 
   const BLEUUID serviceUuid(SERVICE_UUID);
   BLEService service = server.createService(serviceUuid);
@@ -570,10 +591,16 @@ void startBluetooth() {
   dataCharacteristic.onSubscribe([](BLECharacteristic &, const BLEConnInfo &, uint16_t subscription) {
     subscribed.store((subscription & static_cast<uint16_t>(BLESubscription::Notify)) != 0);
   });
-  control.onWrite([](BLECharacteristic &characteristic, const BLEConnInfo &) {
+  control.onWrite([](BLECharacteristic &characteristic, const BLEConnInfo &connection) {
     size_t length = 0;
     const uint8_t *value = characteristic.getValue(&length);
-    if (length == 1) requestControl(value[0]);
+    if (length != 1) return;
+    if (value[0] == DISCONNECT_COMMAND) {
+      const BTStatus result = characteristic.getService().getServer().disconnect(connection.getHandle());
+      if (SERIAL_DIAGNOSTICS && !result) Serial.printf("BLE disconnect failed: %s\n", result.toString());
+    } else {
+      requestControl(value[0]);
+    }
   });
   metadata.setValue(firmwareMetadata());
   publishStatus();
@@ -589,16 +616,11 @@ void startBluetooth() {
   advertisement.addServiceUUID(serviceUuid);
   BLEAdvertisementData response;
   response.setName(DEVICE_NAME);
-  BLEAdvertising advertising = BLE.getAdvertising();
+  advertising = BLE.getAdvertising();
   advertising.setScanResponse(true);
   advertising.setAdvertisementData(advertisement);
   advertising.setScanResponseData(response);
-  const BTStatus advertisingStarted = advertising.start();
-  if (!advertisingStarted) {
-    if (SERIAL_DIAGNOSTICS) Serial.printf("BLE advertising failed: %s\n", advertisingStarted.toString());
-    return;
-  }
-  if (SERIAL_DIAGNOSTICS) Serial.printf("Advertising %s, service %s\n", DEVICE_NAME, SERVICE_UUID);
+  startAdvertising();
 }
 #else
 void startBluetooth() {
@@ -689,7 +711,11 @@ void setup() {
 
 void loop() {
   using namespace BioScope;
-#if ESP_ARDUINO_VERSION_MAJOR < 4
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+  if (!connected.load() && millis() - lastAdvertisingAttempt >= ADVERTISING_RETRY_MS && restartAdvertising.exchange(false)) {
+    startAdvertising();
+  }
+#else
   if (restartAdvertising.exchange(false) && !connected.load()) BLEDevice::startAdvertising();
 #endif
   const uint8_t requested = requestedControl.exchange(0);

@@ -215,7 +215,27 @@ test('diagnostic scan requests all BLE devices and retains BioScope GATT access'
   assert.equal(f.transport.snapshot().deviceName, 'BioScope-ESP32-C3')
   assert.equal(f.transport.snapshot().stage, 'samples')
   assert.equal(f.characteristic.started, 1)
-  f.transport.disconnect()
+  await f.transport.disconnect()
+  assert.deepEqual(f.commands, [])
+})
+
+test('a C3 that advertises link release receives the disconnect command before local GATT closes', async () => {
+  const f = fixture(json({ ...c3Metadata, disconnectCommand: true }), true)
+  let acknowledge!: () => void
+  Object.assign(f.control, { writeValueWithResponse(value: Uint8Array) {
+    f.commands.push(value[0])
+    return new Promise<void>(resolve => { acknowledge = resolve })
+  } })
+  await f.transport.connect()
+  const closing = f.transport.disconnect()
+  assert.deepEqual(f.commands, [0x20])
+  assert.equal(f.transport.snapshot().status, 'disconnecting')
+  assert.equal(f.server.connected, true)
+  f.server.disconnect()
+  acknowledge()
+  await closing
+  assert.equal(f.transport.snapshot().status, 'disconnected')
+  assert.equal(f.transport.snapshot().error, null)
 })
 
 test('C3 uses status to switch modes, suppresses old epochs, and updates sensor health independently', async () => {

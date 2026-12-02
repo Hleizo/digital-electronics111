@@ -1,6 +1,6 @@
 import { MAX_TIME_WINDOW_SECONDS } from '../../config/defaults.ts'
 import type { BluetoothAdapter, BluetoothCharacteristic, BluetoothDeviceHandle, C3DeviceState, C3Mode, ConnectionStage, HardwareSample, HardwareStatus } from './types'
-import { BLE_CONTROL_UUID, BLE_INPUT_STATUS_UUID, BLE_STATUS_UUID, BLE_UUIDS, BlePacketDecoder, C3_INPUT_COMMAND_BASE, C3_MODE_IDS, HARDWARE_SAMPLE_RATE, parseC3DeviceState, parseFirmwareMetadata, sampleRateForMode, UnsupportedHardwareConfigurationError } from './protocol.ts'
+import { BLE_CONTROL_UUID, BLE_INPUT_STATUS_UUID, BLE_STATUS_UUID, BLE_UUIDS, BlePacketDecoder, C3_DISCONNECT_COMMAND, C3_INPUT_COMMAND_BASE, C3_MODE_IDS, HARDWARE_SAMPLE_RATE, parseC3DeviceState, parseFirmwareMetadata, sampleRateForMode, UnsupportedHardwareConfigurationError } from './protocol.ts'
 export type { AnalogHardwareSample, BluetoothAdapter, BluetoothCharacteristic, BluetoothDeviceHandle, BluetoothGattServer, BluetoothService, BluetoothStatus, C3Mode, ConnectionStage, HardwareSample, HardwareStatus } from './types'
 export { BLE_CONTROL_UUID, BLE_INPUT_STATUS_UUID, BLE_STATUS_UUID, BLE_UUIDS, HARDWARE_SAMPLE_RATE, HARDWARE_SAMPLE_INTERVAL_SECONDS, RAW_ADC_MAXIMUM, APPROXIMATE_INPUT_MAXIMUM_VOLTS, BlePacketDecoder, parseCalibrationMetadata, rawToVoltage } from './protocol.ts'
 export type { C3Metadata, CalibrationMetadata } from './protocol'
@@ -26,6 +26,7 @@ export function getBluetoothSupport(): { supported: boolean; message: string } {
 }
 export const BLUETOOTH_AVAILABLE = typeof navigator !== 'undefined' && !!nativeAdapter() && (typeof window === 'undefined' || window.isSecureContext)
 const CLASSIC_VOLTAGE_SOURCE = 'Approximate raw / 4095 × 3.1 V, assuming 11 dB attenuation'
+const DISCONNECT_TIMEOUT_MS = 800
 
 function captureCounters() {
   return { lastPacketAt: null, lastSampleAt: null, receivedSamples: 0, lostSamples: 0, gapEvents: 0, duplicatePackets: 0, invalidPackets: 0, notificationCount: 0 }
@@ -260,10 +261,31 @@ export class Esp32Bluetooth {
       if (attempt === this.attempt) this.update({ status: 'disconnected', error: message })
     }
   }
-  disconnect(): void {
+  async disconnect(): Promise<void> {
+    if (this.state.status === 'disconnecting') return
     this.attempt++
-    const device = this.device
-    this.cleanup(); device?.gatt?.disconnect()
+    const gatt = this.device?.gatt
+    const metadata = this.state.metadata
+    const control = metadata?.version === 2 && metadata.disconnectCommand ? this.control : null
+    const controlBusy = this.controlBusy
+    this.cleanup()
+    if (gatt?.connected && control?.writeValueWithResponse) {
+      this.update({ status: 'disconnecting', stage: 'idle', pendingMode: null, pendingInput: null, error: null, controlError: null })
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      try {
+        // Let an outstanding sensor status or mode request finish first.
+        if (controlBusy) await new Promise(resolve => setTimeout(resolve, 100))
+        await Promise.race([
+          control.writeValueWithResponse(Uint8Array.of(C3_DISCONNECT_COMMAND)),
+          new Promise<void>(resolve => { timeout = setTimeout(resolve, DISCONNECT_TIMEOUT_MS) }),
+        ])
+      } catch {
+        // The ESP32 may already have closed the radio link during the write.
+      } finally {
+        clearTimeout(timeout)
+      }
+    }
+    gatt?.disconnect()
     this.update({ status: 'disconnected', stage: 'idle', pendingMode: null, pendingInput: null, error: null, controlError: null })
   }
 }

@@ -26,7 +26,7 @@ export interface OpticalHardwareSample {
   dac: PhysicalDacSample | null
 }
 export type HardwareSample = AnalogHardwareSample | OpticalHardwareSample
-export type BluetoothStatus = 'disconnected' | 'connecting' | 'connected'
+export type BluetoothStatus = 'disconnected' | 'connecting' | 'connected' | 'disconnecting'
 export interface HardwareStatus {
   status: BluetoothStatus
   stage: ConnectionStage

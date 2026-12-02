@@ -55,7 +55,7 @@ export function HardwarePanel({ bluetooth, latest, renderFps, onConnect }: Props
       <div className="hardware-actions">
         <button className="primary-button" type="button" disabled={!support.supported || data.status !== 'disconnected'} onClick={() => onConnect()}>{data.status === 'connecting' ? 'Connecting…' : 'Connect ESP32'}</button>
         <button className="secondary-button" type="button" disabled={!support.supported || data.status !== 'disconnected'} onClick={() => onConnect(true)} title="Diagnostic chooser. Select your BioScope ESP32 among nearby Bluetooth LE devices.">Scan all BLE devices</button>
-        <button className="secondary-button" type="button" disabled={data.status === 'disconnected'} onClick={() => client.disconnect()}>Disconnect ESP32</button>
+        <button className="secondary-button" type="button" disabled={data.status === 'disconnected' || data.status === 'disconnecting'} onClick={() => void client.disconnect()}>{data.status === 'disconnecting' ? 'Disconnecting…' : 'Disconnect ESP32'}</button>
       </div>
       <p className="hardware-device">Device <strong>{data.deviceName ?? 'None selected'}</strong> · <StatusIndicator label={receiving ? 'Receiving' : 'Not receiving'} tone={receiving ? 'green' : 'amber'} /></p>
       {!support.supported && <p className="hardware-message" role="status">{support.message}</p>}

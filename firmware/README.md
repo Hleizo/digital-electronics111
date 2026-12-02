@@ -93,15 +93,17 @@ BLE advertises during sensor startup. The firmware retries any sensor that fails
 | Service | `9d2f0001-7d9a-4b6f-8c20-1a5d3e700001` | In advertising payload |
 | Data | `9d2f0002-7d9a-4b6f-8c20-1a5d3e700001` | Notify |
 | Metadata | `9d2f0003-7d9a-4b6f-8c20-1a5d3e700001` | Read UTF-8 JSON |
-| Acquisition control | `9d2f0004-7d9a-4b6f-8c20-1a5d3e700001` | Acknowledged write of one byte. Values `1`–`3` select a mode. Values `0x10`–`0x13` select AIN0–AIN3 and activate analog mode. |
+| Acquisition control | `9d2f0004-7d9a-4b6f-8c20-1a5d3e700001` | Acknowledged write of one byte. Values `1`–`3` select a mode. Values `0x10`–`0x13` select AIN0–AIN3 and activate analog mode. When metadata advertises `disconnectCommand`, `0x20` asks the board to release the current BLE link. |
 | Sensor status | `9d2f0005-7d9a-4b6f-8c20-1a5d3e700001` | Read four bytes in order `[mode, epoch, PCF health, MAX health]`. Health 0 means missing, 1 initialization failed, 2 ready, and 3 I²C transfer failed. |
 | Input and sensor status | `9d2f0006-7d9a-4b6f-8c20-1a5d3e700001` | With `pcf.channelSelection` available, read the four status bytes followed by the active PCF8591 channel. |
 
 Firmware metadata examples use the actual addresses, rates, reference, and loopback selection compiled into the flash image.
 
 ```json
-{"version":2,"board":"esp32-c3","pcf":{"address":72,"bits":8,"inputChannel":0,"loopbackChannel":2,"referenceMv":3300,"sampleRateHz":100,"channelSelection":true},"ppg":{"address":87,"bits":18,"sampleRateHz":25,"countsPerDacCode":8,"baselineSamples":20}}
+{"version":2,"board":"esp32-c3","disconnectCommand":true,"pcf":{"address":72,"bits":8,"inputChannel":0,"loopbackChannel":2,"referenceMv":3300,"sampleRateHz":100,"channelSelection":true},"ppg":{"address":87,"bits":18,"sampleRateHz":25,"countsPerDacCode":8,"baselineSamples":20}}
 ```
+
+On Arduino-ESP32 4.x, the optional `disconnectCommand` field lets **Disconnect ESP32** request release of the radio link before the browser closes its GATT session. After disconnection, the firmware restarts advertising from its main loop and retries a failed start.
 
 The notification header has a little-endian uint16 first sample sequence at bytes 0–1, a record count at byte 2, and the mode in bits 0–1 and six-bit capture epoch in bits 2–7 of byte 3. The sequence wraps at 65,536, and timestamps use sequence position and the mode's reported rate. Changing the mode or input advances the epoch and starts a new capture.
 
@@ -122,4 +124,6 @@ arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --warnings all firm
 arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --warnings all firmware/BioScopeI2CScanner
 ```
 
-The full sketch compiled with core 4.0.0 and its flash was verified on COM5. A standalone scan returned real codes from AIN0 through AIN3. Chrome selected each channel through BLE and confirmed AOUT readback on the driving channels. Simultaneous COM5 and BLE captures matched for 252 consecutive ADC/DAC pairs and 216 consecutive red/IR pairs. PPG streaming continued while navigating from Hardware to Signal Studio and ADC and back. The unattended capture verifies optical streaming. Mapping the onboard controls and confirming a finger-contact pulse require physical stimuli. The automated browser suite uses separate software BLE fixtures.
+Both sketches compiled with core 4.0.0. The BioScope flash was verified on COM5. Chrome selected all four inputs and confirmed AOUT readback on the driving channels. Simultaneous COM5 and BLE captures matched for 252 consecutive ADC/DAC pairs and 206 consecutive red/IR pairs. PPG continued streaming across Hardware, Signal Studio, and ADC. Chrome rediscovered the service after disconnect and resumed optical notifications on three consecutive reconnects.
+
+In a separate test on the same wiring, AIN3 held code 136 across 142 physical reads. With the DAC stepped through six levels, the corresponding AIN2 loopback medians ranged from 81 to 191 counts. Red and IR counts responded when their LEDs were stepped independently. The onboard potentiometer and light sensor channel assignments and a finger-contact pulse remain unverified. The automated browser suite uses separate software BLE fixtures.

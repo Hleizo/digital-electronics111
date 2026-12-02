@@ -10,6 +10,7 @@ export const BLE_CONTROL_UUID = '9d2f0004-7d9a-4b6f-8c20-1a5d3e700001'
 export const BLE_STATUS_UUID = '9d2f0005-7d9a-4b6f-8c20-1a5d3e700001'
 export const BLE_INPUT_STATUS_UUID = '9d2f0006-7d9a-4b6f-8c20-1a5d3e700001'
 export const C3_INPUT_COMMAND_BASE = 0x10
+export const C3_DISCONNECT_COMMAND = 0x20
 export const HARDWARE_SAMPLE_RATE = 100
 export const HARDWARE_SAMPLE_INTERVAL_SECONDS = 1 / HARDWARE_SAMPLE_RATE
 export const RAW_ADC_MAXIMUM = 4095
@@ -24,6 +25,7 @@ export interface CalibrationMetadata {
 export interface C3Metadata {
   version: 2
   board: 'esp32-c3'
+  disconnectCommand?: true
   pcf: { address: number; bits: 8; inputChannel: number; loopbackChannel: number | null; referenceMv: number; sampleRateHz: number; channelSelection?: true }
   ppg: { address: 0x57; bits: 18; sampleRateHz: number; countsPerDacCode: number; baselineSamples: number }
 }
@@ -106,6 +108,7 @@ export function parseFirmwareMetadata(value: DataView): FirmwareMetadata {
   return {
     version: 2,
     board: data.board,
+    ...(data.disconnectCommand === true && { disconnectCommand: true }),
     pcf: { address: pcf.address, bits: pcf.bits, inputChannel: pcf.inputChannel, loopbackChannel: pcf.loopbackChannel, referenceMv: pcf.referenceMv, sampleRateHz: pcf.sampleRateHz, ...(pcf.channelSelection === true && { channelSelection: true }) },
     ppg: { address: ppg.address, bits: ppg.bits, sampleRateHz: ppg.sampleRateHz, countsPerDacCode: ppg.countsPerDacCode, baselineSamples: ppg.baselineSamples },
   }
