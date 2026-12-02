@@ -25,7 +25,7 @@ constexpr uint8_t PCF_INPUT_CHANNEL = 0;
 constexpr uint16_t PCF_REFERENCE_MV = 3300;  // Assumes VREF=3.3 V and AGND=GND.
 constexpr bool ENABLE_DAC_LOOPBACK = true; // Existing AOUT -> 1 kΩ -> AIN2, with 100 nF to GND.
 constexpr uint8_t LOOPBACK_CHANNEL = 2;
-constexpr bool SERIAL_DIAGNOSTICS = true;
+constexpr bool SERIAL_DIAGNOSTICS = false; // Enable text diagnostics in place of Serial Plotter output.
 
 namespace BioScope {
 constexpr char DEVICE_NAME[] = "BioScope-ESP32-C3";
@@ -254,14 +254,18 @@ SensorHealth initializeOptical() {
   if (!responds(MAX_ADDRESS)) return Missing;
   uint8_t partId = 0;
   if (!readOpticalRegisters(MAX_PART_ID, &partId, 1)) return InitFailed;
-  Serial.printf("MAX3010x PART_ID=0x%02X (MAX30102 expects 0x15; shared with some family members)\n", partId);
+  if (SERIAL_DIAGNOSTICS) {
+    Serial.printf("MAX3010x PART_ID=0x%02X (MAX30102 expects 0x15; shared with some family members)\n", partId);
+  }
   if (partId != 0x15 || !optical.begin(sensorBus, I2C_CLOCK_HZ, MAX_ADDRESS)) return InitFailed;
   optical.setup(PPG_LED_CURRENT, PPG_FIFO_AVERAGE, 2, PPG_SENSOR_RATE_HZ, PPG_PULSE_WIDTH_US, PPG_ADC_RANGE_NA);
   uint8_t configuration[3], amplitudes[2];
   if (!readOpticalRegisters(MAX_FIFO_CONFIG, configuration, sizeof(configuration)) ||
       !readOpticalRegisters(MAX_LED_RED, amplitudes, sizeof(amplitudes))) return InitFailed;
-  Serial.printf("MAX3010x registers FIFO=0x%02X MODE=0x%02X SPO2=0x%02X LED_RED=0x%02X LED_IR=0x%02X\n",
-    configuration[0], configuration[1], configuration[2], amplitudes[0], amplitudes[1]);
+  if (SERIAL_DIAGNOSTICS) {
+    Serial.printf("MAX3010x registers FIFO=0x%02X MODE=0x%02X SPO2=0x%02X LED_RED=0x%02X LED_IR=0x%02X\n",
+      configuration[0], configuration[1], configuration[2], amplitudes[0], amplitudes[1]);
+  }
   // Average four with rollover enabled, active red+IR, 16384 nA, 100 Hz, 411 µs.
   if ((configuration[0] & 0xf0) != 0x50 || (configuration[1] & 0xc7) != 0x03 ||
       (configuration[2] & 0x7f) != 0x67 || amplitudes[0] != PPG_LED_CURRENT ||
@@ -291,13 +295,13 @@ void retrySensorInitialization() {
 
   if (!initialized(maxSensor)) {
     maxSensor = initializeOptical();
-    if (maxSensor == Ready) Serial.println("MAX30102 ready after I2C retry.");
+    if (SERIAL_DIAGNOSTICS && maxSensor == Ready) Serial.println("MAX30102 ready after I2C retry.");
   }
   if (!initialized(pcf)) {
     pcf = initializePcf();
     if (pcf == Ready) {
       nextAnalogAt = micros() + ANALOG_INTERVAL_US;
-      Serial.println("PCF8591 ready after I2C retry.");
+      if (SERIAL_DIAGNOSTICS) Serial.println("PCF8591 ready after I2C retry.");
     }
   }
 }
@@ -312,7 +316,7 @@ void setMode(Mode next) {
   if (initialized(pcf) && mode == Ppg && !selectPcfChannel(PCF_INPUT_CHANNEL, false)) pcf = TransferFailed;
   nextAnalogAt = micros() + ANALOG_INTERVAL_US;
   publishStatus();
-  Serial.printf("Acquisition mode %u, epoch %u\n", mode, epoch);
+  if (SERIAL_DIAGNOSTICS) Serial.printf("Acquisition mode %u, epoch %u\n", mode, epoch);
 }
 
 void sendBatch() {
@@ -355,6 +359,17 @@ void appendSample(const uint8_t *bytes, uint8_t stride, uint8_t batchSize) {
   haveSample = true;
 }
 
+void printPlotSample(const char *firstLabel, uint32_t first, const char *secondLabel, uint32_t second) {
+  // Leave room for a complete line so an unread serial port cannot stall BLE.
+  constexpr int MAX_LINE_BYTES = sizeof("RED:262143\tIR:262143\r\n") - 1;
+  if (SERIAL_DIAGNOSTICS || Serial.availableForWrite() < MAX_LINE_BYTES) return;
+  Serial.print(firstLabel);
+  Serial.print(first);
+  Serial.print('\t');
+  Serial.print(secondLabel);
+  Serial.println(second);
+}
+
 DacResult driveDac(uint8_t code) {
   DacResult result;
   if (!initialized(pcf)) return result;
@@ -388,6 +403,7 @@ void sampleAnalog() {
   lastDac = driveDac(lastAdc);
   const uint8_t record[] = {lastAdc, lastDac.code, lastDac.readback, lastDac.flags};
   appendSample(record, sizeof(record), ANALOG_BATCH_SIZE);
+  if (lastDac.flags & DAC_VALID) printPlotSample("ADC:", lastAdc, "DAC:", lastDac.code);
 }
 
 uint8_t opticalDacCode(uint32_t ir) {
@@ -412,6 +428,7 @@ void appendPpgSample(uint32_t red, uint32_t infrared) {
     lastDac.code, lastDac.readback
   };
   appendSample(record, mode == PpgDac ? 8 : 6, PPG_BATCH_SIZE);
+  printPlotSample("RED:", lastRed, "IR:", lastIr);
 }
 
 void sampleOptical() {
@@ -473,13 +490,13 @@ String firmwareMetadata() {
 void startBluetooth() {
   const BTStatus initialized = BLE.begin(DEVICE_NAME);
   if (!initialized) {
-    Serial.printf("BLE initialization failed: %s\n", initialized.toString());
+    if (SERIAL_DIAGNOSTICS) Serial.printf("BLE initialization failed: %s\n", initialized.toString());
     return;
   }
 
   BLEServer server = BLE.createServer();
   if (!server) {
-    Serial.println("BLE server creation failed.");
+    if (SERIAL_DIAGNOSTICS) Serial.println("BLE server creation failed.");
     return;
   }
   server.onConnect([](BLEServer &, const BLEConnInfo &) { onBleConnected(); });
@@ -489,7 +506,7 @@ void startBluetooth() {
   const BLEUUID serviceUuid(SERVICE_UUID);
   BLEService service = server.createService(serviceUuid);
   if (!service) {
-    Serial.println("BioScope BLE service creation failed.");
+    if (SERIAL_DIAGNOSTICS) Serial.println("BioScope BLE service creation failed.");
     return;
   }
   dataCharacteristic = service.createCharacteristic(BLEUUID(DATA_UUID), BLEProperty::Notify, BLEPermission::None);
@@ -497,7 +514,7 @@ void startBluetooth() {
   BLECharacteristic control = service.createCharacteristic(BLEUUID(CONTROL_UUID), BLEProperty::Write, BLEPermission::WriteOpen);
   statusCharacteristic = service.createCharacteristic(BLEUUID(STATUS_UUID), BLEProperty::Read, BLEPermission::ReadOpen);
   if (!dataCharacteristic || !metadata || !control || !statusCharacteristic) {
-    Serial.println("BioScope BLE characteristic creation failed.");
+    if (SERIAL_DIAGNOSTICS) Serial.println("BioScope BLE characteristic creation failed.");
     return;
   }
   dataCharacteristic.onSubscribe([](BLECharacteristic &, const BLEConnInfo &, uint16_t subscription) {
@@ -513,7 +530,7 @@ void startBluetooth() {
 
   const BTStatus started = server.start();
   if (!started) {
-    Serial.printf("BLE GATT server start failed: %s\n", started.toString());
+    if (SERIAL_DIAGNOSTICS) Serial.printf("BLE GATT server start failed: %s\n", started.toString());
     return;
   }
 
@@ -528,10 +545,10 @@ void startBluetooth() {
   advertising.setScanResponseData(response);
   const BTStatus advertisingStarted = advertising.start();
   if (!advertisingStarted) {
-    Serial.printf("BLE advertising failed: %s\n", advertisingStarted.toString());
+    if (SERIAL_DIAGNOSTICS) Serial.printf("BLE advertising failed: %s\n", advertisingStarted.toString());
     return;
   }
-  Serial.printf("Advertising %s, service %s\n", DEVICE_NAME, SERVICE_UUID);
+  if (SERIAL_DIAGNOSTICS) Serial.printf("Advertising %s, service %s\n", DEVICE_NAME, SERVICE_UUID);
 }
 #else
 void startBluetooth() {
@@ -562,7 +579,7 @@ void startBluetooth() {
   advertising->setAdvertisementData(advertisement);
   advertising->setScanResponseData(response);
   BLEDevice::startAdvertising();
-  Serial.printf("Advertising %s, service %s\n", DEVICE_NAME, SERVICE_UUID);
+  if (SERIAL_DIAGNOSTICS) Serial.printf("Advertising %s, service %s\n", DEVICE_NAME, SERVICE_UUID);
 }
 #endif
 
@@ -590,25 +607,31 @@ void setup() {
   Serial.begin(115200);
   // Give native USB CDC a moment to enumerate, while still starting headless.
   delay(800);
-  Serial.println("\nBioScope ESP32-C3 / PCF8591 and MAX30102");
-  Serial.printf("Arduino-ESP32 %s, firmware built %s %s\n", ESP_ARDUINO_VERSION_STR, __DATE__, __TIME__);
+  if (SERIAL_DIAGNOSTICS) {
+    Serial.println("\nBioScope ESP32-C3 / PCF8591 and MAX30102");
+    Serial.printf("Arduino-ESP32 %s, firmware built %s %s\n", ESP_ARDUINO_VERSION_STR, __DATE__, __TIME__);
+  }
   // Start GATT and advertising before probing a potentially faulty I2C bus.
   startBluetooth();
   i2cReady = sensorBus.begin(SDA_PIN, SCL_PIN, I2C_CLOCK_HZ);
   if (i2cReady) {
-    sensorBus.setTimeOut(10);
-    scanBus();
-    sensorBus.setTimeOut(50);
+    if (SERIAL_DIAGNOSTICS) {
+      sensorBus.setTimeOut(10);
+      scanBus();
+      sensorBus.setTimeOut(50);
+    }
     pcf = initializePcf();
     maxSensor = initializeOptical();
   } else {
-    Serial.println("I2C initialization failed. Check GPIO assignments.");
+    if (SERIAL_DIAGNOSTICS) Serial.println("I2C initialization failed. Check GPIO assignments.");
     pcf = maxSensor = InitFailed;
   }
-  Serial.printf("PCF8591 0x%02X: %s; AIN%u, reference %u mV, AOUT loopback %s\n",
-    PCF_ADDRESS, healthLabel(pcf), PCF_INPUT_CHANNEL, PCF_REFERENCE_MV, ENABLE_DAC_LOOPBACK ? "enabled" : "disabled");
-  Serial.printf("MAX30102 at 0x%02X: %s; red/IR, %u FIFO records/s\n", MAX_ADDRESS, healthLabel(maxSensor), PPG_SAMPLE_RATE_HZ);
-  Serial.println("Commands when BLE is disconnected: 1=PCF8591, 2=PPG, 3=PPG to DAC.");
+  if (SERIAL_DIAGNOSTICS) {
+    Serial.printf("PCF8591 0x%02X: %s; AIN%u, reference %u mV, AOUT loopback %s\n",
+      PCF_ADDRESS, healthLabel(pcf), PCF_INPUT_CHANNEL, PCF_REFERENCE_MV, ENABLE_DAC_LOOPBACK ? "enabled" : "disabled");
+    Serial.printf("MAX30102 at 0x%02X: %s; red/IR, %u FIFO records/s\n", MAX_ADDRESS, healthLabel(maxSensor), PPG_SAMPLE_RATE_HZ);
+    Serial.println("Commands when BLE is disconnected: 1=PCF8591, 2=PPG, 3=PPG to DAC.");
+  }
   lastSensorRetryAt = millis();
   setMode(STARTUP_MODE);
 }
