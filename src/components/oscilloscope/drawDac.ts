@@ -47,15 +47,15 @@ class VoltagePath {
   }
 }
 
-export function drawDac(context: CanvasRenderingContext2D, width: number, height: number, engine: AnalogAcquisition, trace: DacReconstruction, scale: ScopeConfig) {
+export function drawDac(context: CanvasRenderingContext2D, width: number, height: number, engine: AnalogAcquisition, trace: DacReconstruction, scale: ScopeConfig, voltageCenter = scale.inputMaximum / 2) {
   // The same reference renderer, sample points, time endpoint and voltage map
   // are used by the original analog panel and this synchronized overlay.
-  drawAnalog(context, width, height, engine, scale, scale.inputMaximum, true)
+  drawAnalog(context, width, height, engine, scale, scale.inputMaximum, true, voltageCenter)
   if (!engine.active) return
   trace.sync(engine.samples)
   const window = 10 * scale.timePerDivision
   const from = engine.elapsed - window
-  const maximum = scale.inputMaximum / 2 + 2 * scale.voltsPerDivision
+  const maximum = voltageCenter + 2 * scale.voltsPerDivision
   const xAt = (time: number) => (time - from) / window * width
   const yAt = (voltage: number) => (maximum - voltage) / (4 * scale.voltsPerDivision) * height
   const stairs = new VoltagePath(true)

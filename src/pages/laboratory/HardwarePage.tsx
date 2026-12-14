@@ -26,7 +26,7 @@ export function HardwarePage() {
   const inputChannel = snapshot.deviceState?.inputChannel ?? metadata?.pcf.inputChannel
   const ppg = latest?.kind === 'ppg' || latest?.kind === 'ppg-dac'
   const physicalDac = latest?.kind === 'ppg-dac' || (latest?.kind === 'analog' && inputChannel !== metadata?.pcf.loopbackChannel)
-  const windowSeconds = Math.max(ppg ? 6 : 0, s.config.scope.timePerDivision * 10)
+  const windowSeconds = s.zoomWindow ?? Math.max(ppg ? 6 : 0, s.config.scope.timePerDivision * 10)
   const traceProps = { capture: client.capture, live: snapshot.status === 'connected', sampleRate: snapshot.hardwareSampleRate, windowSeconds }
   const reference = metadata ? metadata.pcf.referenceMv / 1000 : 0
 

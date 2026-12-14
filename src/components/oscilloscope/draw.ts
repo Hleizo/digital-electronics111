@@ -19,11 +19,11 @@ export function drawGrid(context: CanvasRenderingContext2D, width: number, heigh
   }
 }
 
-export function drawAnalog(context: CanvasRenderingContext2D, width: number, height: number, engine: AnalogAcquisition, scale: ScopeConfig, inputMaximum: number, reduceDensePoints = true) {
+export function drawAnalog(context: CanvasRenderingContext2D, width: number, height: number, engine: AnalogAcquisition, scale: ScopeConfig, inputMaximum: number, reduceDensePoints = true, voltageCenter = inputMaximum / 2) {
   const windowSeconds = 10 * scale.timePerDivision
   const windowStart = engine.elapsed - windowSeconds
   const voltageSpan = 4 * scale.voltsPerDivision
-  const voltageMaximum = inputMaximum / 2 + voltageSpan / 2
+  const voltageMaximum = voltageCenter + voltageSpan / 2
   const xAt = (time: number) => (time - windowStart) / windowSeconds * width
   const yAt = (voltage: number) => (voltageMaximum - voltage) / voltageSpan * height
 

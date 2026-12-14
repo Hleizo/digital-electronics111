@@ -9,6 +9,9 @@ export async function runBrowserSuite(q) {
     await delay(100)
     check(await evaluate(`location.pathname===${JSON.stringify(pathname)}`), `navigation reaches ${route}`)
   }
+  const firstTimeTick = () => evaluate('document.querySelector(".scope-panel .time-ticks span").textContent')
+  const zoomInTime = '.scope-zoom button[aria-label="Zoom in on time axis"]'
+  const zoomInHeight = '.scope-zoom button[aria-label="Zoom in vertically"]'
   const setDC = async voltage => { await to('/signal'); await select('Waveform','dc'); await number('DC voltage',voltage); await resume(); await delay(140); await pause() }
   check(await evaluate('document.querySelectorAll(".home-page canvas").length===2&&!document.querySelector(".control-panel")&&!document.querySelector(".measurement-card")'),'homepage has custom illustrations without the instrument dashboard')
   check(await evaluate('getComputedStyle(document.body).backgroundColor==="rgb(247, 247, 243)"&&window.bleFixture.requests===0'),'warm paper identity renders without opening a BLE chooser')
@@ -57,7 +60,15 @@ export async function runBrowserSuite(q) {
   check(await evaluate('window.qa.validate(1.65,8,3.3)'),'ADC page consumes the actual preserved 8-bit sample and drives binary LEDs')
   check(await evaluate('document.querySelector("h1").textContent==="From voltage to numbers."&&document.querySelectorAll(".adc-conversion-bench canvas").length===2&&document.querySelector(".quantization-figure svg").getAttribute("aria-label").includes("code 128")'),'ADC input, quantization characteristic and actual digital output form one conversion experiment')
   check(await evaluate('window.qa.card("ADC digital code").closest("table")!==null'),'ADC live measurements use a semantic technical table')
+  const adcCanvas = await evaluate('window.qa.plot("panel-01").toDataURL()')
+  await click(zoomInTime)
+  await click(zoomInHeight)
+  check(await firstTimeTick() === '-0.50' && await evaluate('window.qa.plot("panel-01").toDataURL()') !== adcCanvas && await evaluate('window.qa.validate(1.65,8,3.3)'), 'ADC zoom redraws a paused waveform without changing its captured sample')
   await to('/dac');check(Math.abs(await metric('DAC output voltage')-128/255*3.3)<.000002,'DAC page preserves the same ADC word with endpoint mapping')
+  check(await firstTimeTick() === '-0.50' && await evaluate('document.querySelector(".scope-panel .voltage-ticks span").textContent') === '2.65', 'DAC shows the same zoom after navigation')
+  await click('.scope-zoom button[aria-label="Zoom out on time axis"]')
+  check(await firstTimeTick() === '-1.00', 'zooming out shows more recorded time')
+  await click('.scope-zoom > button')
   check(await evaluate('document.querySelector("h1").textContent==="Rebuilding the signal."&&!!document.querySelector(".r2r-schematic svg")&&document.querySelector(".r2r-panel").textContent.includes("not an electrical circuit simulation")'),'DAC bench includes the wide output instrument and an explicitly illustrative R-2R schematic')
   await screenshot('r2r-desktop.png','.r2r-panel')
   await to('/signal');check(await metric('Elapsed acquisition')===elapsed&&await metric('Input voltage')===1.65,'paused acquisition time, source settings and samples survive page navigation')
@@ -118,7 +129,7 @@ export async function runBrowserSuite(q) {
     for(const [width,height] of [[1024,900],[390,844],[360,800]]) {
       await cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});await delay(100)
       check(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'),`${route} fits ${width}px without document overflow`)
-      const clipped=await evaluate('Array.from(document.querySelectorAll("input[type=number],input[type=range],select,.toggle,.hardware-actions button")).filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&(r.left<0||r.right>document.documentElement.clientWidth+1)}).map(e=>e.getAttribute("aria-label")||e.textContent)')
+      const clipped=await evaluate('Array.from(document.querySelectorAll("input[type=number],input[type=range],select,.toggle,.hardware-actions button,.scope-zoom button")).filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&(r.left<0||r.right>document.documentElement.clientWidth+1)}).map(e=>e.getAttribute("aria-label")||e.textContent)')
       check(clipped.length===0,`${route} controls stay inside ${width}px: ${clipped.join(', ')}`)
     }
     await screenshot(`${route.slice(1)}-mobile.png`)
@@ -157,6 +168,11 @@ export async function runBrowserSuite(q) {
   check(await metric('Red PPG')===131370&&await metric('Infrared PPG')===91336&&await metric('Hardware sample rate')===50,'PPG displays unmodified optical counts at the FIFO record rate')
   check(await evaluate('document.querySelectorAll(".hardware-chain canvas").length===2&&!document.querySelector(".hardware-visualization [aria-label*=Voltage]")'),'PPG does not display an analog waveform or a DAC trace')
   check(await evaluate('Number(document.querySelector(".hardware-chain .voltage-ticks span").textContent)===131371'),'PPG autoscale shows a small variation around a high DC level')
+  await click(zoomInTime)
+  await click(zoomInHeight)
+  check(await firstTimeTick() === '-3.00' && await metric('Red PPG') === 131370 && await evaluate('Number(document.querySelector(".hardware-chain .voltage-ticks span").textContent)<131371'), 'hardware zoom narrows the time and height ranges while preserving RED counts')
+  await click('.scope-zoom > button')
+  check(await firstTimeTick() === '-6.00', 'reset zoom returns the hardware graph to its original time range')
   await select('PPG vertical scale','full');await delay(100)
   check(await evaluate('document.querySelector(".hardware-chain .voltage-ticks span").textContent==="262143"'),'PPG can also display the full sensor range')
   await to('/signal');check(await evaluate('Number.isNaN(window.qa.metric("Input voltage"))'),'the optical stream does not enter the educational voltage pipeline')

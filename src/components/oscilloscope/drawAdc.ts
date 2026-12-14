@@ -12,13 +12,12 @@ function assign(point: PlotPoint, time: number, value: number, clipped: boolean,
  * holds visualize discrete codes; no analog DAC reconstruction is performed.
  * The allocation-free code/error helpers are the same transfer used by convert().
  */
-export function drawAdc(context: CanvasRenderingContext2D, width: number, height: number, engine: AnalogAcquisition, model: AdcModel, windowSeconds: number, metric: 'code' | 'error', color: string) {
+export function drawAdc(context: CanvasRenderingContext2D, width: number, height: number, engine: AnalogAcquisition, model: AdcModel, windowSeconds: number, metric: 'code' | 'error', color: string,
+  axisMinimum = metric === 'code' ? 0 : -model.errorBound, axisMaximum = metric === 'code' ? model.maximumCode : model.errorBound) {
   if (!engine.active) return
   const start = engine.elapsed - windowSeconds
   const xAt = (time: number) => (time - start) / windowSeconds * width
-  const yAt = (value: number) => metric === 'code'
-    ? (1 - value / model.maximumCode) * (height - 1)
-    : (model.errorBound - value) / model.delta * (height - 1)
+  const yAt = (value: number) => (axisMaximum - value) / (axisMaximum - axisMinimum) * (height - 1)
   const normal = new Path2D()
   const clipped = new Path2D()
   let hasPrevious = false

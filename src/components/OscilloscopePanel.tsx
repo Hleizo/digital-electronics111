@@ -11,6 +11,8 @@ import type { AdcModel } from '../core/adc'
 import type { DacReconstruction } from '../core/dac/reconstruction'
 import { drawDac } from './oscilloscope/drawDac'
 import { subscribeFrame } from '../utils/frameLoop'
+import { useBioScope } from '../context/BioScopeContext'
+import { ZoomControls } from './oscilloscope/ZoomControls'
 
 export interface DacPlotConfig {
   engine: AnalogAcquisition
@@ -53,6 +55,19 @@ interface OscilloscopePanelProps {
 export function OscilloscopePanel({ channel, title, subtitle, accent, legend, emptyLabel, footer, referenceVoltage, analog, controls, adc, details, dac }: OscilloscopePanelProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const id = `panel-${channel}`
+  const { zoomWindow, verticalZoom, voltageCenter } = useBioScope()
+  const voltageScale = analog?.scale ?? dac?.scale
+  const voltsPerDivision = (voltageScale?.voltsPerDivision ?? 1) / verticalZoom
+  const center = verticalZoom > 1 ? voltageCenter : referenceVoltage / 2
+  const timeWindow = zoomWindow ?? 10 * (voltageScale?.timePerDivision ?? adc?.timePerDivision ?? TIME_WINDOW_MS / 10)
+  const timePerDivision = timeWindow / 10
+  const metric = adc?.metric ?? 'code'
+  const codeMaximum = adc?.model.maximumCode ?? 0
+  const codeCenter = adc && verticalZoom > 1 ? adc.model.codeFor(center) : codeMaximum / 2
+  const adcCenter = metric === 'error' ? 0 : codeCenter
+  const adcHalfSpan = (metric === 'error' ? adc?.model.errorBound ?? 0 : codeMaximum / 2) / verticalZoom
+  const adcMinimum = adcCenter - adcHalfSpan
+  const adcMaximum = adcCenter + adcHalfSpan
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -73,9 +88,9 @@ export function OscilloscopePanel({ channel, title, subtitle, accent, legend, em
       context.clearRect(0, 0, width, height)
       if (gridContext) context.drawImage(grid, 0, 0, width, height)
       else drawGrid(context, width, height)
-      if (analog) drawAnalog(context, width, height, analog.engine, analog.scale, referenceVoltage)
-      if (adc) drawAdc(context, width, height, adc.engine, adc.model, 10 * adc.timePerDivision, adc.metric ?? 'code', accent === 'cyan' ? '#317a86' : '#b36b38')
-      if (dac) drawDac(context, width, height, dac.engine, dac.trace, dac.scale)
+      if (analog) drawAnalog(context, width, height, analog.engine, { ...analog.scale, timePerDivision, voltsPerDivision }, referenceVoltage, true, center)
+      if (adc) drawAdc(context, width, height, adc.engine, adc.model, timeWindow, metric, accent === 'cyan' ? '#317a86' : '#b36b38', adcMinimum, adcMaximum)
+      if (dac) drawDac(context, width, height, dac.engine, dac.trace, { ...dac.scale, timePerDivision, voltsPerDivision }, center)
     }
     const resize = () => {
       const bounds = canvas.getBoundingClientRect()
@@ -98,28 +113,29 @@ export function OscilloscopePanel({ channel, title, subtitle, accent, legend, em
       unsubscribe = subscribeFrame(render)
     }
     return () => { unsubscribe(); observer.disconnect(); window.removeEventListener('resize', resize) }
-  }, [analog?.engine, analog?.status, analog?.scale, analog?.signalConfig, referenceVoltage, footer, adc?.engine, adc?.status, adc?.model, adc?.timePerDivision, adc?.metric, adc?.animate, adc?.refreshTime, dac?.engine, dac?.status, dac?.trace, dac?.scale, dac?.settings, dac?.referenceConfig, dac?.animate, dac?.refreshTime, accent])
+  }, [analog?.engine, analog?.status, analog?.scale, analog?.signalConfig, referenceVoltage, footer, adc?.engine, adc?.status, adc?.model, adc?.animate, adc?.refreshTime, dac?.engine, dac?.status, dac?.trace, dac?.scale, dac?.settings, dac?.referenceConfig, dac?.animate, dac?.refreshTime, accent, timeWindow, timePerDivision, voltsPerDivision, center, metric, adcMinimum, adcMaximum])
 
-  const voltageScale = analog?.scale ?? dac?.scale
-  const voltageMaximum = voltageScale ? referenceVoltage / 2 + 2 * voltageScale.voltsPerDivision : referenceVoltage
-  const voltageSpan = voltageScale ? 4 * voltageScale.voltsPerDivision : referenceVoltage
-  const timeWindow = voltageScale ? voltageScale.timePerDivision * 10 : adc ? adc.timePerDivision * 10 : TIME_WINDOW_MS
+  const voltageMaximum = voltageScale ? center + 2 * voltsPerDivision : referenceVoltage
+  const voltageSpan = voltageScale ? 4 * voltsPerDivision : referenceVoltage
   const status = analog?.status ?? adc?.status ?? dac?.status
   const hasSignal = status && status !== 'idle'
   const timeIsSeconds = !!(analog || adc || dac)
-  const metric = adc?.metric ?? 'code'
   const hardwareInput = analog?.engine.inputSource === 'hardware' || dac?.engine.inputSource === 'hardware'
   const description = analog
-    ? `${title}: ${analog.status}, ${hardwareInput ? 'received voltage estimates joined only across adjacent samples' : 'continuous synthetic analog model'}, cyan captured sample points. ${analog.scale.timePerDivision} s/div, ${analog.scale.voltsPerDivision} V/div.`
+    ? `${title}: ${analog.status}, ${hardwareInput ? 'received voltage estimates joined only across adjacent samples' : 'continuous synthetic analog model'}, cyan captured sample points. ${timePerDivision} s/div, ${voltsPerDivision} V/div.`
     : adc ? `${title}: ${adc.status}, ${adc.model.resolution}-bit ${metric === 'code' ? `digital staircase, codes 0 to ${adc.model.maximumCode}` : `quantization error bounded by ${(adc.model.errorBound * 1000).toFixed(3)} mV for in-range inputs`}. Synchronized ${timeWindow}-second window. Clipping is red.`
     : dac ? `${title}: ${dac.status}, ${hardwareInput ? 'received voltage estimates' : 'original synthetic model'} green, captured ADC points cyan, calculated DAC staircase purple${dac.trace.enabled ? ', RC output amber' : ', filter bypassed'}. Same voltage and time scales as input.` : `${title}: empty voltage/time grid.`
-  const ticks = [0, 0.25, 0.5, 0.75, 1].map(fraction => adc
-    ? metric === 'code' ? String(Math.round((1 - fraction) * adc.model.maximumCode)) : ((adc.model.errorBound - fraction * adc.model.delta) * 1000).toFixed(3)
-    : (voltageMaximum - fraction * voltageSpan).toFixed(2))
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map(fraction => {
+    if (!adc) return (voltageMaximum - fraction * voltageSpan).toFixed(voltsPerDivision < 0.01 ? 3 : 2)
+    const value = adcMaximum - fraction * (adcMaximum - adcMinimum)
+    if (metric === 'error') return (value * 1000).toFixed(3)
+    return value.toFixed(adcHalfSpan < 2 ? 1 : 0)
+  })
 
   return <section className={`scope-panel accent-${accent}${dac ? ' scope-panel--dac' : ''}`} aria-labelledby={id} data-acquisition={status ?? 'idle'}>
     <div className="scope-heading"><div className="scope-title"><span className="channel-badge">{channel}</span><div><h3 id={id}>{title}</h3><p>{subtitle}</p></div></div><span className={`panel-state${hasSignal ? ' panel-state--active' : ''}`}>{hasSignal ? status.toUpperCase() : 'NO DATA'}</span></div>
     {controls}
+    {timeIsSeconds && <ZoomControls timeWindow={timeWindow} />}
     <div className="scope-plot">
       <GraphAxisLabel axis="voltage">{adc ? metric === 'code' ? 'Digital code' : 'Error (mV)' : 'Voltage (V)'}</GraphAxisLabel>
       <div className="voltage-ticks" aria-hidden="true">{ticks.map((tick, index) => <span key={index}>{tick}</span>)}</div>
@@ -127,7 +143,7 @@ export function OscilloscopePanel({ channel, title, subtitle, accent, legend, em
       <div className="time-ticks" aria-hidden="true">{[0, 0.2, 0.4, 0.6, 0.8, 1].map(fraction => <span key={fraction}>{timeIsSeconds ? ((fraction - 1) * timeWindow).toFixed(2) : fraction * timeWindow}</span>)}</div>
       <GraphAxisLabel axis="time">{timeIsSeconds ? 'Time from present (s)' : 'Time (ms)'}</GraphAxisLabel>
     </div>
-    <div className="scope-footer"><GraphLegend label={legend} accent={accent} />{analog && <GraphLegend label="Sampled points" accent="cyan" points />}{dac && <><GraphLegend label="Original analog" accent="green" /><GraphLegend label="ADC samples" accent="cyan" points />{dac.trace.enabled && <GraphLegend label="RC filtered" accent="amber" />}</>}{adc && <span className="clipped-legend"><span />Clipped</span>}<span>{footer}</span><span className="division-label">{voltageScale ? `${voltageScale.timePerDivision} s/div · ${voltageScale.voltsPerDivision} V/div` : adc ? `${adc.timePerDivision} s/div` : `${TIME_WINDOW_MS / 10} ms/div`}</span></div>
+    <div className="scope-footer"><GraphLegend label={legend} accent={accent} />{analog && <GraphLegend label="Sampled points" accent="cyan" points />}{dac && <><GraphLegend label="Original analog" accent="green" /><GraphLegend label="ADC samples" accent="cyan" points />{dac.trace.enabled && <GraphLegend label="RC filtered" accent="amber" />}</>}{adc && <span className="clipped-legend"><span />Clipped</span>}<span>{footer}</span><span className="division-label">{voltageScale ? `${timePerDivision} s/div · ${voltsPerDivision} V/div` : adc ? `${timePerDivision} s/div` : `${TIME_WINDOW_MS / 10} ms/div`}</span></div>
     {details}
   </section>
 }

@@ -47,6 +47,13 @@
 .signal-instrument .plot-canvas--analog { height: clamp(330px,48vh,560px); }
 .signal-instrument .scope-heading { padding-top: 15px; }
 .scope-annotations { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px 20px; border-top: 1px solid var(--border); padding: 12px 0; font-size: 8px; }
+.scope-zoom { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding-block: 0 4px; }
+.scope-zoom-axis { display: inline-flex; align-items: center; gap: 3px; }
+.scope-zoom-axis > span { margin-inline-end: 2px; color: var(--secondary); font-size: 11px; }
+.scope-zoom button { min-width: 30px; min-height: 30px; padding: 2px 8px; border: 1px solid var(--border); background: var(--paper); color: var(--ink); font: 11px var(--mono); }
+.scope-zoom-axis button { font-size: 15px; }
+.scope-zoom button:hover:enabled { background: var(--surface); }
+.scope-zoom button:disabled { opacity: .55; }
 .signal-page .signal-readings { grid-template-columns: repeat(4,minmax(0,1fr)); margin-top: 8px; }
 .signal-page .lab-settings { top: 90px; }
 .signal-page .lab-settings .control-panel { padding-left: 20px; }

@@ -55,7 +55,7 @@ export function SignalMeasurements({ includeInput = true }: { includeInput?: boo
 }
 export function AdcReference({ view }: { view: 'reference' | 'comparison' }) {
   const s = useBioScope()
-  return <AdcEducation view={view} model={s.adcModel} engine={s.acquisition.engine} status={s.acquisition.status} sample={s.sample} elapsed={s.analog.elapsed} timePerDivision={s.config.scope.timePerDivision} samplingFrequency={s.processingConfig.adc.samplingFrequency} />
+  return <AdcEducation view={view} model={s.adcModel} engine={s.acquisition.engine} status={s.acquisition.status} sample={s.sample} elapsed={s.analog.elapsed} timePerDivision={s.zoomWindow === null ? s.config.scope.timePerDivision : s.zoomWindow / 10} samplingFrequency={s.processingConfig.adc.samplingFrequency} />
 }
 export function DacReference({ view, showLadder = true }: { view: 'reference' | 'comparison'; showLadder?: boolean }) {
   const s = useBioScope()
